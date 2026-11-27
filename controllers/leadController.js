@@ -1856,7 +1856,7 @@ exports.pushLeadToLeadrat = async (req, res) => {
         "Content-Type": "application/json",
         "API-Key": apiKey,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify([payload]),
       signal: AbortSignal.timeout(20000),
     });
 
