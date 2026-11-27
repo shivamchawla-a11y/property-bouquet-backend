@@ -1714,3 +1714,285 @@ exports.deleteLead = async (req, res) => {
     });
   }
 };
+
+// =========================================================
+// LEADRAT CRM: BUILD WEBSITE INTEGRATION PAYLOAD
+// =========================================================
+
+const getIndiaSubmissionParts = (dateValue) => {
+  const date = new Date(dateValue || Date.now());
+  const dateParts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "2-digit",
+    year: "2-digit",
+  }).formatToParts(date);
+  const timeParts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+
+  const getPart = (parts, type) => parts.find((part) => part.type === type)?.value || "";
+
+  return {
+    submittedDate: `${getPart(dateParts, "day")}-${getPart(dateParts, "month")}-${getPart(dateParts, "year")}`,
+    submittedTime: `${getPart(timeParts, "hour")}:${getPart(timeParts, "minute")}:${getPart(timeParts, "second")}`,
+  };
+};
+
+const buildLeadratWebsitePayload = (lead) => {
+  const roi = lead.roiDetails || {};
+  const latestNote = Array.isArray(lead.notes) && lead.notes.length
+    ? cleanString(lead.notes[lead.notes.length - 1]?.text, 2000)
+    : "";
+  const { submittedDate, submittedTime } = getIndiaSubmissionParts(lead.createdAt || new Date());
+
+  return {
+    name: cleanString(lead.name, 150),
+    state: "",
+    city: "",
+    location: cleanString(roi.location, 250),
+    budget: "",
+    notes: latestNote,
+    email: cleanString(lead.email, 254),
+    countryCode: "91",
+    mobile: normalizeIndianPhone(lead.phone),
+    project: cleanString(lead.property, 500),
+    property: cleanString(lead.property, 500),
+    leadExpectedBudget: "",
+    propertyType: cleanString(roi.propertyType, 100),
+    submittedDate,
+    submittedTime,
+    LeadId: "",
+    subsource: cleanString(lead.source, 200) || "Website",
+    leadStatus: cleanString(lead.status, 100) || "New",
+    callRecordingUrl: "",
+    scheduledDate: "",
+    additionalProperties: {
+      websiteLeadId: String(lead._id),
+      leadType: cleanString(lead.leadType, 100) || "General",
+      source: cleanString(lead.source, 200) || "Website",
+      pageUrl: cleanString(lead.pageUrl, 2000),
+      pagePath: cleanString(lead.pagePath, 1000),
+      pageTitle: cleanString(lead.pageTitle, 500),
+      roiDetails: JSON.stringify(roi),
+    },
+  };
+};
+
+// =========================================================
+// SUPERADMIN: PUSH ONE APPROVED LEAD TO LEADRAT
+// =========================================================
+// This endpoint is intentionally manual. Website enquiries are NEVER
+// pushed to Leadrat automatically when they are created.
+// =========================================================
+
+exports.pushLeadToLeadrat = async (req, res) => {
+  const leadId = req.params.id;
+  const apiKey = process.env.LEADRAT_API_KEY;
+  const endpoint = process.env.LEADRAT_API_URL || "https://connect.leadrat.com/api/v1/integration/Website";
+
+  if (!apiKey) {
+    return res.status(503).json({
+      success: false,
+      message: "Leadrat is not configured. Add LEADRAT_API_KEY to the backend environment and restart the server.",
+    });
+  }
+
+  if (typeof fetch !== "function") {
+    return res.status(500).json({
+      success: false,
+      message: "This server needs Node.js 18 or later for the built-in fetch API.",
+    });
+  }
+
+  try {
+    // Atomic claim prevents two admin clicks/requests from pushing the same
+    // lead at the same time. Failed requests can be retried; uncertain ones cannot.
+    const lead = await Lead.findOneAndUpdate(
+      {
+        _id: leadId,
+        $or: [
+          { leadratSyncStatus: { $exists: false } },
+          { leadratSyncStatus: { $in: ["Pending Review", "Failed"] } },
+        ],
+      },
+      {
+        $set: {
+          leadratSyncStatus: "Sending",
+          leadratLastError: "",
+          leadratLastResponse: null,
+        },
+        $inc: { leadratAttempts: 1 },
+      },
+      { new: true }
+    );
+
+    if (!lead) {
+      const current = await Lead.findById(leadId).select("leadratSyncStatus");
+      if (!current) {
+        return res.status(404).json({ success: false, message: "Lead not found." });
+      }
+
+      return res.status(409).json({
+        success: false,
+        message: current.leadratSyncStatus === "Needs Verification"
+          ? "Leadrat's response was uncertain. Verify the lead inside Leadrat before attempting another push."
+          : `This lead cannot be pushed while its CRM status is ${current.leadratSyncStatus || "unknown"}.`,
+        data: { leadratSyncStatus: current.leadratSyncStatus || "Pending Review" },
+      });
+    }
+
+    const payload = buildLeadratWebsitePayload(lead);
+
+    // Match the API-Key header specified in the forwarded Leadrat email.
+    // The API key is read only from the server environment, never the browser.
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "API-Key": apiKey,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20000),
+    });
+
+    let responseBody = null;
+    let responseText = "";
+
+    try {
+      responseText = await response.text();
+      responseBody = responseText ? JSON.parse(responseText) : null;
+    } catch {
+      responseBody = null;
+    }
+
+    const responseSummary = {
+      httpStatus: response.status,
+      body: responseText.slice(0, 3000),
+    };
+
+    // The supplied Postman video shows HTTP 200 with
+    // { succeeded: true, data: true }. Accept either explicit success flag.
+    const confirmedSuccess = response.ok && (
+      responseBody?.succeeded === true || responseBody?.data === true
+    );
+
+    if (confirmedSuccess) {
+      const updatedLead = await Lead.findByIdAndUpdate(
+        lead._id,
+        {
+          $set: {
+            leadratSyncStatus: "Sent",
+            leadratSyncedAt: new Date(),
+            leadratLastError: "",
+            leadratLastResponse: responseSummary,
+          },
+        },
+        { new: true }
+      );
+
+      return res.json({
+        success: true,
+        message: "Lead was accepted by the Leadrat integration endpoint.",
+        data: updatedLead,
+      });
+    }
+
+    // A 4xx or an explicit succeeded:false is a definite rejection.
+    // A 5xx may occur after CRM creation, so its outcome must be verified.
+    const explicitClientFailure =
+      (response.status >= 400 && response.status < 500) ||
+      responseBody?.succeeded === false;
+    const needsVerification = !explicitClientFailure;
+    const errorMessage =
+      cleanString(responseBody?.message, 1000) ||
+      cleanString(responseBody?.errors, 1000) ||
+      (needsVerification
+        ? "Leadrat returned an unexpected response. Verify the lead in Leadrat before retrying."
+        : `Leadrat returned HTTP ${response.status}.`);
+
+    await Lead.findByIdAndUpdate(lead._id, {
+      $set: {
+        leadratSyncStatus: needsVerification ? "Needs Verification" : "Failed",
+        leadratLastError: errorMessage,
+        leadratLastResponse: responseSummary,
+      },
+    });
+
+    return res.status(explicitClientFailure ? 502 : 202).json({
+      success: false,
+      message: errorMessage,
+      data: {
+        leadratSyncStatus: needsVerification ? "Needs Verification" : "Failed",
+      },
+    });
+  } catch (error) {
+    console.error("LEADRAT PUSH ERROR:", error?.message || error);
+
+    // A timeout/network error may happen after Leadrat has already created
+    // the lead. Do not offer a blind retry that could create a duplicate.
+    try {
+      await Lead.findByIdAndUpdate(leadId, {
+        $set: {
+          leadratSyncStatus: "Needs Verification",
+          leadratLastError: "The request did not return a definitive result. Check Leadrat before retrying.",
+        },
+      });
+    } catch (saveError) {
+      console.error("LEADRAT STATUS SAVE ERROR:", saveError?.message || saveError);
+    }
+
+    return res.status(202).json({
+      success: false,
+      message: "The Leadrat request outcome is uncertain. Check Leadrat before trying again to avoid a duplicate lead.",
+      data: { leadratSyncStatus: "Needs Verification" },
+    });
+  }
+};
+
+// =========================================================
+// SUPERADMIN: REJECT A LEAD SO IT IS NOT SENT TO LEADRAT
+// =========================================================
+
+exports.rejectLeadFromLeadrat = async (req, res) => {
+  try {
+    const lead = await Lead.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        $or: [
+          { leadratSyncStatus: { $exists: false } },
+          { leadratSyncStatus: { $in: ["Pending Review", "Failed"] } },
+        ],
+      },
+      {
+        $set: {
+          leadratSyncStatus: "Rejected",
+          leadratLastError: "",
+        },
+      },
+      { new: true }
+    );
+
+    if (lead) {
+      return res.json({ success: true, message: "Lead rejected. It will not be sent to Leadrat.", data: lead });
+    }
+
+    const existing = await Lead.findById(req.params.id).select("leadratSyncStatus");
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Lead not found." });
+    }
+
+    return res.status(409).json({
+      success: false,
+      message: `This lead cannot be rejected while its CRM status is ${existing.leadratSyncStatus || "unknown"}.`,
+    });
+  } catch (error) {
+    console.error("REJECT LEAD ERROR:", error?.message || error);
+    return res.status(500).json({ success: false, message: "Could not reject this lead." });
+  }
+};
+

@@ -269,6 +269,48 @@ source: {
 
     /*
     ========================================================
+    LEADRAT CRM REVIEW / PUSH STATUS
+    ========================================================
+    New leads stay on the website until SuperAdmin pushes them.
+    */
+
+    leadratSyncStatus: {
+      type: String,
+      enum: [
+        "Pending Review",
+        "Sending",
+        "Sent",
+        "Rejected",
+        "Failed",
+        "Needs Verification",
+      ],
+      default: "Pending Review",
+      index: true,
+    },
+
+    leadratSyncedAt: {
+      type: Date,
+      default: null,
+    },
+
+    leadratLastError: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    leadratAttempts: {
+      type: Number,
+      default: 0,
+    },
+
+    leadratLastResponse: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+
+    /*
+    ========================================================
     NOTES
     ========================================================
     */
