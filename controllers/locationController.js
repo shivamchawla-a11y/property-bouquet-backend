@@ -1,2030 +1,1998 @@
-const Location = require("../models/Location");
-const Property = require("../models/Property");
-const slugify = require("../utils/slugify");
+const Lead = require("../models/Lead");
+const { Resend } = require("resend");
 
-/* ============================================================
-   HELPER — BUILD FULL PARENT CHAIN
+const resend = new Resend(process.env.RESEND_API_KEY);
 
-   Example:
+// =========================================================
+// PROPERTY BOUQUET BRAND CONFIGURATION
+// =========================================================
 
-   Sector 56
-     ↓
-   Golf Course Road
-     ↓
-   Gurgaon
+const BRAND = {
+  name: "Property Bouquet",
+  logo: "https://propertybouquet.com/logowhole.webp",
+  website: "https://propertybouquet.com",
+  phone: "+919090106101",
+  displayPhone: "+91 90901 06101",
+  email: "info@propertybouquet.com",
+  notificationEmail: "kushank.pal@amethystlandbase.com",
 
-   Result:
-
-   Sector 56
-     -> parent Golf Course Road
-          -> parent Gurgaon
-============================================================ */
-
-const buildParentChain = async (location) => {
-  if (!location) return null;
-
-  const result = {
-    ...(location.toObject?.() || location),
-    parent: null,
-  };
-
-  let current = location;
-  let currentResult = result;
-
-  const visited = new Set();
-
-  while (current?.parent) {
-    const parentId =
-      current.parent?._id?.toString?.() ||
-      current.parent?.toString?.();
-
-    if (!parentId) break;
-
-    // Prevent accidental circular parent relationships
-    if (visited.has(parentId)) {
-      break;
-    }
-
-    visited.add(parentId);
-
-    const parentLocation =
-      await Location.findById(parentId).lean();
-
-    if (!parentLocation) {
-      break;
-    }
-
-    const parentResult = {
-      ...parentLocation,
-      parent: null,
-    };
-
-    currentResult.parent = parentResult;
-
-    current = parentLocation;
-    currentResult = parentResult;
-  }
-
-  return result;
+  green: "#0f3b2e",
+  darkGreen: "#081f19",
+  gold: "#c89d58",
+  ivory: "#f7f3ee",
+  white: "#ffffff",
+  text: "#26342d",
+  muted: "#73786f",
+  border: "#e9e2d7",
+  whatsapp: "#25D366",
 };
 
-/* ============================================================
-   HELPER — GET ALL CHILD LOCATION IDS
+// =========================================================
+// SHARED HELPERS
+// =========================================================
 
-   Example:
+const escapeHtml = (value) =>
+  String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 
-   Gurgaon
-   ├── Golf Course Road
-   │   ├── Sector 56
-   │   └── Sector 55
-   └── MG Road
+const cleanString = (value, maxLength = 500) =>
+  typeof value === "string"
+    ? value.trim().slice(0, maxLength)
+    : "";
 
-   Requesting Gurgaon returns Gurgaon + all descendants.
-============================================================ */
-
-const getAllChildIds = async (parentId) => {
-  const children = await Location.find({
-    parent: parentId,
-  }).select("_id");
-
-  let ids = [parentId];
-
-  for (const child of children) {
-    const childIds = await getAllChildIds(child._id);
-    ids = ids.concat(childIds);
+const formatCurrency = (value) => {
+  if (value === undefined || value === null || value === "") {
+    return "—";
   }
 
-  return ids;
+  const number = Number(value);
+
+  if (!Number.isFinite(number)) {
+    return "—";
+  }
+
+  return `₹${number.toLocaleString("en-IN", {
+    maximumFractionDigits: 2,
+  })}`;
 };
 
-/* ============================================================
-   HELPER — LOCATION URL PREPOSITION
+const formatPercent = (value) => {
+  if (value === undefined || value === null || value === "") {
+    return "—";
+  }
 
-   Roads / Expressways / Highways → "on"
-   Sectors / Cities / Localities → "in"
-============================================================ */
+  const number = Number(value);
 
-const getLocationPreposition = (location) => {
-  const name = String(location?.name || "")
-    .trim()
-    .toLowerCase();
+  if (!Number.isFinite(number)) {
+    return "—";
+  }
 
-  const slug = String(location?.slug || "")
-    .trim()
-    .toLowerCase();
+  return `${number.toLocaleString("en-IN", {
+    maximumFractionDigits: 2,
+  })}%`;
+};
 
-  const value = `${name} ${slug}`;
+const formatDate = (date = new Date()) => {
+  const validDate = new Date(date);
 
-  const onKeywords = [
-    "expressway",
-    "express way",
-    "highway",
-    "road",
-    "street",
-    "avenue",
-    "boulevard",
-    "drive",
-    "marg",
+  if (Number.isNaN(validDate.getTime())) {
+    return "Not available";
+  }
+
+  return (
+    new Intl.DateTimeFormat("en-IN", {
+      dateStyle: "medium",
+      timeStyle: "short",
+      timeZone: "Asia/Kolkata",
+    }).format(validDate) + " IST"
+  );
+};
+
+// Only allow HTTP and HTTPS links in emails.
+const safeExternalUrl = (value) => {
+  const raw = String(value ?? "").trim();
+
+  try {
+    const url = new URL(raw);
+
+    if (url.protocol === "https:" || url.protocol === "http:") {
+      return url.href;
+    }
+  } catch {
+    // Invalid URLs are intentionally omitted.
+  }
+
+  return "";
+};
+
+// Normalize Indian phone numbers before using them in contact links.
+const normalizeIndianPhone = (value) => {
+  const digits = String(value ?? "").replace(/\D/g, "");
+
+  if (/^[6-9]\d{9}$/.test(digits)) {
+    return digits;
+  }
+
+  if (/^91[6-9]\d{9}$/.test(digits)) {
+    return digits.slice(2);
+  }
+
+  if (/^0[6-9]\d{9}$/.test(digits)) {
+    return digits.slice(1);
+  }
+
+  return "";
+};
+
+const createWhatsAppUrl = (phone, message) => {
+  const mobile = normalizeIndianPhone(phone);
+
+  if (!mobile) {
+    return "";
+  }
+
+  return `https://wa.me/91${mobile}?text=${encodeURIComponent(message)}`;
+};
+
+const createMailtoUrl = (email) => {
+  const value = cleanString(email, 254);
+
+  if (!value || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+    return "";
+  }
+
+  return `mailto:${value}`;
+};
+
+const emailLink = (url, label, color = BRAND.gold) => {
+  const safeUrl = safeExternalUrl(url);
+
+  if (!safeUrl) {
+    return escapeHtml(label);
+  }
+
+  return `
+    <a
+      href="${escapeHtml(safeUrl)}"
+      target="_blank"
+      style="color:${color};text-decoration:underline;overflow-wrap:anywhere;"
+    >${escapeHtml(label)}</a>
+  `;
+};
+
+// =========================================================
+// REUSABLE EMAIL COMPONENTS
+// =========================================================
+
+const actionButton = (
+  url,
+  label,
+  background = BRAND.green,
+  color = BRAND.white
+) => {
+  const rawUrl = String(url ?? "").trim();
+
+  // Permit only the URL schemes required by these email buttons.
+  const validUrl =
+    /^(https?:\/\/|tel:)/i.test(rawUrl) &&
+    (rawUrl.startsWith("https://") ||
+      rawUrl.startsWith("http://") ||
+      /^tel:\+?[0-9]+$/i.test(rawUrl));
+
+  if (!validUrl) {
+    return "";
+  }
+
+  return `
+    <a
+      href="${escapeHtml(rawUrl)}"
+      target="_blank"
+      style="
+        display:inline-block;
+        margin:5px 3px;
+        padding:13px 19px;
+        background:${background};
+        color:${color};
+        font-family:Arial,Helvetica,sans-serif;
+        font-size:12px;
+        font-weight:bold;
+        line-height:18px;
+        text-align:center;
+        text-decoration:none;
+        border-radius:5px;
+      "
+    >${escapeHtml(label)}</a>
+  `;
+};
+
+const emailRow = (label, value, alternate = false) => `
+  <tr style="background:${alternate ? "#f8f6f1" : "#ffffff"};">
+    <td
+      width="38%"
+      valign="top"
+      style="
+        padding:12px 10px;
+        color:#72766f;
+        font-size:12px;
+        line-height:19px;
+        border-bottom:1px solid #eeeae2;
+      "
+    >
+      ${escapeHtml(label)}
+    </td>
+
+    <td
+      valign="top"
+      style="
+        padding:12px 10px;
+        color:#24372d;
+        font-size:12px;
+        line-height:19px;
+        overflow-wrap:anywhere;
+        word-break:break-word;
+        border-bottom:1px solid #eeeae2;
+      "
+    >
+      ${value}
+    </td>
+  </tr>
+`;
+
+const emailSectionTitle = (title) => `
+  <tr>
+    <td
+      colspan="2"
+      style="
+        padding:23px 0 10px;
+        color:${BRAND.green};
+        font-size:12px;
+        font-weight:bold;
+        letter-spacing:1.4px;
+      "
+    >
+      ${escapeHtml(title)}
+    </td>
+  </tr>
+`;
+
+// =========================================================
+// MASTER EMAIL LAYOUT
+// =========================================================
+
+const emailShell = ({
+  title,
+  preheader,
+  content,
+  footer = true,
+}) => `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0"
+  >
+
+  <meta name="color-scheme" content="light">
+  <meta name="supported-color-schemes" content="light">
+
+  <title>${escapeHtml(title)}</title>
+</head>
+
+<body
+  style="
+    margin:0;
+    padding:0;
+    background:#f0eee8;
+    font-family:Arial,Helvetica,sans-serif;
+    color:${BRAND.text};
+    -webkit-text-size-adjust:100%;
+  "
+>
+
+  <div
+    style="
+      display:none!important;
+      visibility:hidden;
+      opacity:0;
+      color:transparent;
+      height:0;
+      width:0;
+      overflow:hidden;
+      mso-hide:all;
+    "
+  >${escapeHtml(preheader)}</div>
+
+  <table
+    role="presentation"
+    width="100%"
+    cellpadding="0"
+    cellspacing="0"
+    border="0"
+    style="width:100%;background:#f0eee8;"
+  >
+    <tr>
+      <td align="center" style="padding:24px 10px;">
+
+        <table
+          role="presentation"
+          width="640"
+          cellpadding="0"
+          cellspacing="0"
+          border="0"
+          style="
+            width:100%;
+            max-width:640px;
+            background:#ffffff;
+            border-radius:10px;
+            overflow:hidden;
+          "
+        >
+
+          <!-- BRAND HEADER -->
+
+          <tr>
+            <td
+              align="center"
+              style="
+                padding:24px 20px 20px;
+                background:${BRAND.ivory};
+                border-bottom:3px solid ${BRAND.gold};
+              "
+            >
+
+              <a
+                href="${BRAND.website}"
+                target="_blank"
+                style="text-decoration:none;"
+              >
+                <img
+                  src="${BRAND.logo}"
+                  width="280"
+                  alt="Property Bouquet — Luxury Real Estate Advisory"
+                  style="
+                    display:block;
+                    width:280px;
+                    max-width:100%;
+                    height:auto;
+                    margin:0 auto;
+                    border:0;
+                    outline:none;
+                    text-decoration:none;
+                  "
+                >
+              </a>
+
+              <p
+                style="
+                  margin:12px 0 0;
+                  color:${BRAND.green};
+                  font-size:10px;
+                  line-height:17px;
+                  letter-spacing:2px;
+                  text-transform:uppercase;
+                "
+              >
+                Luxury Real Estate Advisory
+              </p>
+
+            </td>
+          </tr>
+
+          <!-- EMAIL CONTENT -->
+
+          ${content}
+
+          ${
+            footer
+              ? `
+          <!-- FOOTER -->
+
+          <tr>
+            <td
+              align="center"
+              style="
+                padding:24px 18px;
+                background:${BRAND.ivory};
+                border-top:1px solid ${BRAND.border};
+              "
+            >
+
+              <p
+                style="
+                  margin:0 0 8px;
+                  color:${BRAND.green};
+                  font-size:12px;
+                  font-weight:bold;
+                  letter-spacing:2px;
+                "
+              >
+                PROPERTY BOUQUET
+              </p>
+
+              <p
+                style="
+                  margin:0 0 10px;
+                  color:#777d76;
+                  font-size:11px;
+                  line-height:19px;
+                "
+              >
+                Luxury Properties &bull; Gurgaon &bull; Delhi NCR
+              </p>
+
+              <p
+                style="
+                  margin:0;
+                  font-size:11px;
+                  line-height:21px;
+                "
+              >
+                <a
+                  href="${BRAND.website}"
+                  target="_blank"
+                  style="
+                    color:#84642f;
+                    text-decoration:none;
+                  "
+                >propertybouquet.com</a>
+
+                &nbsp;&bull;&nbsp;
+
+                <a
+                  href="mailto:${BRAND.email}"
+                  style="
+                    color:#84642f;
+                    text-decoration:none;
+                  "
+                >${BRAND.email}</a>
+              </p>
+
+              <p
+                style="
+                  margin:14px 0 0;
+                  color:#92938d;
+                  font-size:10px;
+                  line-height:17px;
+                "
+              >
+                This email relates to a Property Bouquet enquiry.
+              </p>
+
+            </td>
+          </tr>
+          `
+              : ""
+          }
+
+        </table>
+
+      </td>
+    </tr>
+  </table>
+
+</body>
+</html>
+`;
+
+// =========================================================
+// ADMIN LEAD NOTIFICATION EMAIL
+// =========================================================
+
+const buildAdminEmail = ({
+  name,
+  phone,
+  email,
+  property,
+  source,
+  leadType,
+  pageUrl,
+  pagePath,
+  pageTitle,
+  roiDetails,
+  createdAt,
+}) => {
+  const isROI = leadType === "ROI Calculator";
+  const roi = roiDetails || {};
+
+  const safeName = escapeHtml(name);
+  const safePhone = escapeHtml(phone);
+  const safeProperty = escapeHtml(property || "General Enquiry");
+  const safeSource = escapeHtml(source);
+  const safeLeadType = escapeHtml(leadType);
+
+  const normalizedPhone = normalizeIndianPhone(phone);
+
+  const leadInformation = [
+    ["Customer Name", safeName],
+
+    [
+      "Phone Number",
+      normalizedPhone
+        ? `<a href="tel:+91${normalizedPhone}" style="color:${BRAND.green};font-weight:bold;text-decoration:none;">${safePhone}</a>`
+        : safePhone,
+    ],
+
+    [
+      "Email Address",
+      email
+        ? emailLink(createMailtoUrl(email), email)
+        : "Not provided",
+    ],
+
+    ["Enquiry Type", safeLeadType],
+    ["Property / Requirement", safeProperty],
+    ["Lead Source", safeSource],
+    ["Lead Priority", "Warm"],
+    ["Lead Status", "New"],
+    ["Received On", escapeHtml(formatDate(createdAt))],
   ];
 
-  return onKeywords.some((keyword) =>
-    value.includes(keyword)
-  )
-    ? "on"
-    : "in";
-};
+  if (pageUrl) {
+    const safeUrl = safeExternalUrl(pageUrl);
 
-/* ============================================================
-   HELPER — BUILD PUBLIC LOCATION SLUG
-
-   Examples:
-
-   Gurgaon
-   → properties-in-gurgaon
-
-   Dwarka Expressway under Gurgaon
-   → properties-on-dwarka-expressway-gurgaon
-
-   Golf Course Road under Gurgaon
-   → properties-on-golf-course-road-gurgaon
-
-   Sector 56 under Golf Course Road under Gurgaon
-   → properties-in-sector-56-gurgaon
-
-   IMPORTANT:
-   Only CURRENT LOCATION + ROOT LOCATION are used.
-============================================================ */
-
-const buildLocationPublicSlug = (location) => {
-  if (!location) return "";
-
-  const currentPart = slugify(
-    location.slug ||
-      location.name ||
-      ""
-  );
-
-  if (!currentPart) return "";
-
-  let root = location;
-
-  const visited = new Set();
-
-  while (root?.parent) {
-    const parentId =
-      root.parent?._id?.toString?.() ||
-      root.parent?.toString?.();
-
-    if (!parentId) break;
-
-    if (visited.has(parentId)) {
-      break;
-    }
-
-    visited.add(parentId);
-
-    root = root.parent;
+    leadInformation.push([
+      "Page URL",
+      safeUrl
+        ? emailLink(safeUrl, pageUrl)
+        : escapeHtml(pageUrl),
+    ]);
   }
 
-  const rootPart = slugify(
-    root?.slug ||
-      root?.name ||
-      ""
-  );
-
-  const preposition =
-    getLocationPreposition(location);
-
-  if (
-    rootPart &&
-    rootPart !== currentPart
-  ) {
-    return `properties-${preposition}-${currentPart}-${rootPart}`;
+  if (pagePath) {
+    leadInformation.push([
+      "Page Path",
+      escapeHtml(pagePath),
+    ]);
   }
 
-  return `properties-${preposition}-${currentPart}`;
-};
-
-/* ============================================================
-   CREATE LOCATION
-============================================================ */
-
-exports.createLocation = async (req, res) => {
-  try {
-    const {
-      name,
-      parent,
-      image,
-    } = req.body;
-
-    if (!name || !name.trim()) {
-      return res.status(400).json({
-        message: "Name is required ❌",
-      });
-    }
-
-    // CHECK PARENT EXISTS
-    if (parent) {
-      const parentExists =
-        await Location.findById(parent);
-
-      if (!parentExists) {
-        return res.status(400).json({
-          message: "Parent not found ❌",
-        });
-      }
-    }
-
-    const trimmedName =
-      name.trim();
-
-    // PREVENT DUPLICATE UNDER SAME PARENT
-    const existing =
-      await Location.findOne({
-        name: trimmedName,
-        parent: parent || null,
-      });
-
-    if (existing) {
-      return res.status(400).json({
-        message:
-          "Location already exists under same parent ❌",
-      });
-    }
-
-    const location =
-      await Location.create({
-        name: trimmedName,
-        slug: slugify(trimmedName),
-        parent: parent || null,
-        image: image || "",
-      });
-
-    res.status(201).json({
-      success: true,
-      data: location,
-    });
-  } catch (err) {
-    console.error(
-      "CREATE LOCATION ERROR:",
-      err
-    );
-
-    if (err.code === 11000) {
-      return res.status(400).json({
-        message:
-          "Duplicate value detected ❌",
-        error: err.keyValue,
-      });
-    }
-
-    res.status(500).json({
-      message:
-        err.message ||
-        "Server error ❌",
-    });
+  if (pageTitle) {
+    leadInformation.push([
+      "Page Title",
+      escapeHtml(pageTitle),
+    ]);
   }
-};
 
-/* ============================================================
-   GET LOCATION + ITS PROPERTIES
-
-   Supports:
-
-   /api/locations/sector-56
-
-   Response:
-
-   location
-   └── parent
-       └── parent
-           └── ...
-
-   Also returns:
-
-   - publicSlug
-   - properties
-============================================================ */
-
-exports.getLocationBySlug = async (
-  req,
-  res
-) => {
-  try {
-    const { slug } = req.params;
-
-    const location =
-      await Location.findOne({
-        slug,
-      });
-
-    if (!location) {
-      return res.status(404).json({
-        success: false,
-        message:
-          "Location not found ❌",
-      });
-    }
-
-    // BUILD COMPLETE PARENT CHAIN
-    const locationWithParents =
-      await buildParentChain(
-        location
-      );
-
-    // GET CURRENT LOCATION + ALL DESCENDANTS
-    const locationIds =
-      await getAllChildIds(
-        location._id
-      );
-
-    // GET PROPERTIES
-    const properties =
-      await Property.find({
-        "locationData.locationRef": {
-          $in: locationIds,
-        },
-        isActive: true,
-      })
-        .populate(
-          "coreDetails.developerRef",
-          "name logo"
-        )
-        .populate(
-          "categoryData.categoryRef",
-          "name"
-        )
-        .lean();
-
-    // PUBLIC URL
-    const publicSlug =
-      buildLocationPublicSlug(
-        locationWithParents
-      );
-
-    return res.json({
-      success: true,
-      location:
-        locationWithParents,
-      publicSlug,
-      properties,
-    });
-  } catch (err) {
-    console.error(
-      "GET LOCATION BY SLUG ERROR:",
-      err
-    );
-
-    res.status(500).json({
-      success: false,
-      message:
-        err.message ||
-        "Server error ❌",
-    });
-  }
-};
-
-/* ============================================================
-   GET ALL LOCATIONS
-============================================================ */
-
-exports.getLocations = async (
-  req,
-  res
-) => {
-  try {
-    const locations =
-      await Location.find()
-        .populate("parent");
-
-    res.json({
-      success: true,
-      data: locations,
-    });
-  } catch (err) {
-    console.error(
-      "GET LOCATIONS ERROR:",
-      err
-    );
-
-    res.status(500).json({
-      message:
-        err.message ||
-        "Server error ❌",
-    });
-  }
-};
-
-/* ============================================================
-   GET LOCATION TREE
-============================================================ */
-
-exports.getLocationsTree = async (
-  req,
-  res
-) => {
-  try {
-    const locations =
-      await Location.find().lean();
-
-    const map = {};
-    const tree = [];
-
-    // CREATE MAP
-    locations.forEach((loc) => {
-      map[loc._id.toString()] = {
-        ...loc,
-        children: [],
-      };
-    });
-
-    // BUILD TREE
-    locations.forEach((loc) => {
-      if (loc.parent) {
-        const parentId =
-          loc.parent.toString();
-
-        if (map[parentId]) {
-          map[parentId].children.push(
-            map[loc._id.toString()]
-          );
-        }
-      } else {
-        tree.push(
-          map[loc._id.toString()]
-        );
-      }
-    });
-
-    res.json({
-      success: true,
-      data: tree,
-    });
-  } catch (err) {
-    console.error(
-      "TREE ERROR:",
-      err
-    );
-
-    res.status(500).json({
-      message:
-        err.message ||
-        "Server error ❌",
-    });
-  }
-};
-
-/* ============================================================
-   DELETE LOCATION
-============================================================ */
-
-exports.deleteLocation = async (
-  req,
-  res
-) => {
-  try {
-    const locationId =
-      req.params.id;
-
-    // CHECK CHILDREN
-    const hasChildren =
-      await Location.findOne({
-        parent: locationId,
-      });
-
-    if (hasChildren) {
-      return res.status(400).json({
-        message:
-          "Delete child locations first ❌",
-      });
-    }
-
-    // CHECK PROPERTY USAGE
-    const propertyExists =
-      await Property.findOne({
-        "locationData.locationRef":
-          locationId,
-      });
-
-    if (propertyExists) {
-      return res.status(400).json({
-        message:
-          "Cannot delete. Used in properties ❌",
-      });
-    }
-
-    await Location.findByIdAndDelete(
-      locationId
-    );
-
-    res.json({
-      success: true,
-      message:
-        "Location deleted ✅",
-    });
-  } catch (err) {
-    console.error(
-      "DELETE ERROR:",
-      err
-    );
-
-    res.status(500).json({
-      message:
-        err.message ||
-        "Server error ❌",
-    });
-  }
-};
-
-/* ============================================================
-   UPDATE LOCATION
-============================================================ */
-
-exports.updateLocation = async (
-  req,
-  res
-) => {
-  try {
-    const {
-      name,
-      image,
-    } = req.body;
-
-    if (!name || !name.trim()) {
-      return res.status(400).json({
-        message:
-          "Name is required ❌",
-      });
-    }
-
-    const locationId =
-      req.params.id;
-
-    // CHECK IF EXISTS
-    const location =
-      await Location.findById(
-        locationId
-      );
-
-    if (!location) {
-      return res.status(404).json({
-        message:
-          "Location not found ❌",
-      });
-    }
-
-    const trimmedName =
-      name.trim();
-
-    // PREVENT DUPLICATE UNDER SAME PARENT
-    const existing =
-      await Location.findOne({
-        name: trimmedName,
-        parent:
-          location.parent || null,
-        _id: {
-          $ne: locationId,
-        },
-      });
-
-    if (existing) {
-      return res.status(400).json({
-        message:
-          "Duplicate name under same parent ❌",
-      });
-    }
-
-    location.name =
-      trimmedName;
-
-    location.slug =
-      slugify(trimmedName);
-
-    if (image !== undefined) {
-      location.image =
-        image;
-    }
-
-    await location.save();
-
-    res.json({
-      success: true,
-      data: location,
-    });
-  } catch (err) {
-    console.error(
-      "UPDATE LOCATION ERROR:",
-      err
-    );
-
-    if (err.code === 11000) {
-      return res.status(400).json({
-        message:
-          "Duplicate value detected ❌",
-      });
-    }
-
-    res.status(500).json({
-      message:
-        err.message ||
-        "Server error ❌",
-    });
-  }
-};
-
-/* ============================================================
-   GET LOCATION BY PUBLIC SEO SLUG
-
-   Examples:
-
-   /api/locations/public/properties-in-gurgaon
-
-   /api/locations/public/properties-on-golf-course-road-gurgaon
-
-   /api/locations/public/properties-in-sector-56-gurgaon
-============================================================ */
-
-exports.getLocationByPublicSlug =
-  async (req, res) => {
-    try {
-      const {
-        publicSlug,
-      } = req.params;
-
-      if (!publicSlug) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Public location slug is required ❌",
-        });
-      }
-
-      /*
-       * IMPORTANT:
-       * Remove leading/trailing slashes only.
-       */
-      const cleanPublicSlug =
-        String(publicSlug)
-          .trim()
-          .toLowerCase()
-          .replace(
-            /^\/+|\/+$/g,
-            ""
-          );
-
-      if (!cleanPublicSlug) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid public location slug ❌",
-        });
-      }
-
-      // GET ALL LOCATIONS
-      const locations =
-        await Location.find().lean();
-
-      if (!locations.length) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "No locations found ❌",
-        });
-      }
-
-      // BUILD LOCATION MAP
-      const locationMap =
-        new Map();
-
-      locations.forEach(
-        (location) => {
-          locationMap.set(
-            location._id.toString(),
-            location
-          );
-        }
-      );
-
-      // BUILD ROOT LOCATION
-      const getRootLocation =
-        (location) => {
-          let current =
-            location;
-
-          const visited =
-            new Set();
-
-          while (
-            current?.parent
-          ) {
-            const parentId =
-              current.parent?.toString?.();
-
-            if (!parentId) {
-              break;
-            }
-
-            if (
-              visited.has(
-                parentId
-              )
-            ) {
-              break;
-            }
-
-            visited.add(
-              parentId
-            );
-
-            const parent =
-              locationMap.get(
-                parentId
-              );
-
-            if (!parent) {
-              break;
-            }
-
-            current =
-              parent;
-          }
-
-          return current;
-        };
-
-      // BUILD PUBLIC SLUG
-      const buildPublicSlug =
-        (location) => {
-          if (!location) {
-            return "";
-          }
-
-          const currentPart =
-            slugify(
-              location.slug ||
-                location.name ||
-                ""
-            );
-
-          if (!currentPart) {
-            return "";
-          }
-
-          const root =
-            getRootLocation(
-              location
-            );
-
-          const rootPart =
-            slugify(
-              root?.slug ||
-                root?.name ||
-                ""
-            );
-
-          const preposition =
-            getLocationPreposition(
-              location
-            );
-
-          if (
-            rootPart &&
-            rootPart !==
-              currentPart
-          ) {
-            return `properties-${preposition}-${currentPart}-${rootPart}`;
-          }
-
-          return `properties-${preposition}-${currentPart}`;
-        };
-
-      // FIND LOCATION
-      const matchedLocation =
-        locations.find(
-          (location) =>
-            buildPublicSlug(
-              location
-            ) ===
-            cleanPublicSlug
-        );
-
-      if (!matchedLocation) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Location not found ❌",
-        });
-      }
-
-      // BUILD FULL PARENT OBJECT CHAIN
-      const buildLocationWithParents =
-        (location) => {
-          if (!location) {
-            return null;
-          }
-
-          const result = {
-            ...location,
-            parent: null,
-          };
-
-          let current =
-            location;
-
-          let currentResult =
-            result;
-
-          const visited =
-            new Set();
-
-          while (
-            current?.parent
-          ) {
-            const parentId =
-              current.parent?.toString?.();
-
-            if (!parentId) {
-              break;
-            }
-
-            if (
-              visited.has(
-                parentId
-              )
-            ) {
-              break;
-            }
-
-            visited.add(
-              parentId
-            );
-
-            const parent =
-              locationMap.get(
-                parentId
-              );
-
-            if (!parent) {
-              break;
-            }
-
-            const parentResult = {
-              ...parent,
-              parent: null,
-            };
-
-            currentResult.parent =
-              parentResult;
-
-            current =
-              parent;
-
-            currentResult =
-              parentResult;
-          }
-
-          return result;
-        };
-
-      const locationWithParents =
-        buildLocationWithParents(
-          matchedLocation
-        );
-
-      // GET CURRENT LOCATION + ALL CHILDREN
-      const getAllChildIdsFromMap =
-        (parentId) => {
-          const ids = [
-            parentId,
-          ];
-
-          const children =
-            locations.filter(
-              (location) =>
-                location.parent &&
-                location.parent
-                  .toString() ===
-                  parentId.toString()
-            );
-
-          for (
-            const child of
-              children
-          ) {
-            const childIds =
-              getAllChildIdsFromMap(
-                child._id
-              );
-
-            ids.push(
-              ...childIds
-            );
-          }
-
-          return ids;
-        };
-
-      const locationIds =
-        getAllChildIdsFromMap(
-          matchedLocation._id
-        );
-
-      // GET PROPERTIES
-      const properties =
-        await Property.find({
-          "locationData.locationRef": {
-            $in: locationIds,
-          },
-          isActive: true,
-        })
-          .populate(
-            "coreDetails.developerRef",
-            "name logo"
-          )
-          .populate(
-            "categoryData.categoryRef",
-            "name"
-          )
-          .lean();
-
-      return res.json({
-        success: true,
-        location:
-          locationWithParents,
-        properties,
-        backendSlug:
-          matchedLocation.slug,
-        publicSlug:
-          buildPublicSlug(
-            matchedLocation
-          ),
-      });
-    } catch (err) {
-      console.error(
-        "GET LOCATION BY PUBLIC SLUG ERROR:",
-        err
-      );
-
-      return res.status(500).json({
-        success: false,
-        message:
-          err.message ||
-          "Server error ❌",
-      });
-    }
-  };
-
-/* ============================================================
-   GET LOCATION BY ID FOR ADMIN PAGE EDITOR
-
-   GET /api/locations/by-id/:id
-============================================================ */
-
-exports.getLocationById =
-  async (req, res) => {
-    try {
-      const location =
-        await Location.findById(
-          req.params.id
-        ).lean();
-
-      if (!location) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Location not found ❌",
-        });
-      }
-
-      return res.json({
-        success: true,
-        location,
-      });
-    } catch (err) {
-      console.error(
-        "GET LOCATION BY ID ERROR:",
-        err
-      );
-
-      return res.status(500).json({
-        success: false,
-        message:
-          err.message ||
-          "Server error ❌",
-      });
-    }
-  };
-
-/* ============================================================
-   UPDATE LOCATION PAGE CONTENT
-
-   PATCH /api/locations/page-content/:id
-
-   IMPORTANT ARCHITECTURE:
-
-   pageContent is an OPTIONAL CUSTOM OVERRIDE layer.
-
-   The public location components provide their own
-   static/default content.
-
-   pageContent only stores values customized from
-   the admin editor.
-
-   Rich-text fields are stored as normal strings.
-
-   IMPORTANT:
-   We do NOT strip HTML from rich-text fields.
-
-   Therefore both of these work:
-
-   Plain text:
-   "This is a location description."
-
-   Rich text:
-   "<p>This is <strong>a location description</strong>.</p>"
-============================================================ */
-
-exports.updateLocationPageContent = async (
-  req,
-  res
-) => {
-  try {
-    /* ==========================================================
-       LOCATION ID
-    ========================================================== */
-
-    const locationId =
-      req.params.id;
-
-    if (!locationId) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Location ID is required ❌",
-      });
-    }
-
-    /* ==========================================================
-       REQUEST BODY
-    ========================================================== */
-
-    const { pageContent } =
-      req.body;
-
-    if (
-      !pageContent ||
-      typeof pageContent !== "object" ||
-      Array.isArray(pageContent)
-    ) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Valid pageContent is required ❌",
-      });
-    }
-
-    /* ==========================================================
-       FIND LOCATION
-    ========================================================== */
-
-    const location =
-      await Location.findById(
-        locationId
-      );
-
-    if (!location) {
-      return res.status(404).json({
-        success: false,
-        message:
-          "Location not found ❌",
-      });
-    }
-
-    /* ==========================================================
-       HELPERS
-    ========================================================== */
-
-    /*
-     * IMPORTANT:
-     *
-     * safeString intentionally does NOT:
-     *
-     * - strip HTML
-     * - sanitize HTML
-     * - decode HTML
-     * - trim HTML
-     *
-     * This means RichTextEditor HTML is preserved exactly
-     * as received.
-     */
-    const safeString = (value) => {
-      if (
-        value === null ||
-        value === undefined
-      ) {
-        return "";
-      }
-
-      return String(value);
-    };
-
-    const safeBoolean = (
-      value,
-      defaultValue = true
-    ) => {
-      if (typeof value === "boolean") {
-        return value;
-      }
-
-      return defaultValue;
-    };
-
-    const cleanStringArray = (
-      value
-    ) => {
-      if (!Array.isArray(value)) {
-        return [];
-      }
-
-      return value.map(
-        (item) =>
-          safeString(item)
-      );
-    };
-
-    /* ==========================================================
-       HERO
-    ========================================================== */
-
-    const hero =
-      pageContent.hero &&
-      typeof pageContent.hero === "object" &&
-      !Array.isArray(
-        pageContent.hero
-      )
-        ? pageContent.hero
-        : {};
-
-    const benefits = Array.isArray(
-      hero.benefits
+  const leadRows = leadInformation
+    .map(([label, value], index) =>
+      emailRow(label, value, index % 2 === 0)
     )
-      ? hero.benefits.map(
-          (item) =>
-            safeString(item)
-        )
-      : [];
+    .join("");
 
-    const mobileBenefits =
-      Array.isArray(
-        hero.mobileBenefits
-      )
-        ? hero.mobileBenefits.map(
-            (item) =>
-              safeString(item)
-          )
-        : [];
+  // -------------------------------------------------------
+  // ROI CALCULATOR DETAILS
+  // -------------------------------------------------------
 
-    /* ==========================================================
-       ABOUT
-    ========================================================== */
+  let roiSection = "";
 
-    const about =
-      pageContent.about &&
-      typeof pageContent.about === "object" &&
-      !Array.isArray(
-        pageContent.about
-      )
-        ? pageContent.about
-        : {};
+  if (isROI) {
+    const investmentRows = [
+      ["Property Value", formatCurrency(roi.propertyValue)],
 
-    const highlights =
-      Array.isArray(
-        about.highlights
-      )
-        ? about.highlights.map(
-            (item) => ({
-              title:
-                safeString(
-                  item?.title
-                ),
+      [
+        "Down Payment",
+        `${formatCurrency(roi.downPayment)}${
+          roi.downPaymentPercent !== undefined &&
+          roi.downPaymentPercent !== null &&
+          roi.downPaymentPercent !== ""
+            ? ` (${formatPercent(roi.downPaymentPercent)})`
+            : ""
+        }`,
+      ],
 
-              description:
-                safeString(
-                  item?.description
-                ),
-            })
-          )
-        : [];
+      [
+        "Loan Amount",
+        `${formatCurrency(roi.loanAmount)}${
+          roi.loanPercent !== undefined &&
+          roi.loanPercent !== null &&
+          roi.loanPercent !== ""
+            ? ` (${formatPercent(roi.loanPercent)})`
+            : ""
+        }`,
+      ],
 
-    const marketInsights =
-      Array.isArray(
-        about.marketInsights
-      )
-        ? about.marketInsights.map(
-            (item) => ({
-              title:
-                safeString(
-                  item?.title
-                ),
+      ["Interest Rate", formatPercent(roi.interestRate)],
 
-              description:
-                safeString(
-                  item?.description
-                ),
-            })
-          )
-        : [];
+      [
+        "Loan Tenure",
+        roi.loanTenure !== undefined &&
+        roi.loanTenure !== null &&
+        roi.loanTenure !== ""
+          ? `${escapeHtml(roi.loanTenure)} Years`
+          : "—",
+      ],
 
-    /* ==========================================================
-       REAL ESTATE TYPES
-    ========================================================== */
+      ["Monthly Rent", formatCurrency(roi.monthlyRent)],
 
-    const realEstateTypes =
-      pageContent.realEstateTypes &&
-      typeof pageContent.realEstateTypes ===
-        "object" &&
-      !Array.isArray(
-        pageContent.realEstateTypes
-      )
-        ? pageContent.realEstateTypes
-        : {};
+      ["Rent Escalation", formatPercent(roi.rentEscalation)],
 
-    /*
-     * IMPORTANT:
-     *
-     * cards[].description is rich-text compatible.
-     *
-     * We use safeString only, so HTML is preserved.
-     */
-    const realEstateCards =
-      Array.isArray(
-        realEstateTypes.cards
-      )
-        ? realEstateTypes.cards.map(
-            (item) => ({
-              title:
-                safeString(
-                  item?.title
-                ),
+      [
+        "Holding Period",
+        roi.holdingPeriod !== undefined &&
+        roi.holdingPeriod !== null &&
+        roi.holdingPeriod !== ""
+          ? `${escapeHtml(roi.holdingPeriod)} Years`
+          : "—",
+      ],
+    ];
 
-              description:
-                safeString(
-                  item?.description
-                ),
-            })
-          )
-        : [];
+    const returnRows = [
+      ["Total Appreciation", formatCurrency(roi.totalAppreciation)],
+      ["Gross Returns", formatCurrency(roi.grossReturns)],
+      ["Total Profit", formatCurrency(roi.totalProfit)],
+      ["Return on Investment", formatPercent(roi.roi)],
+    ];
 
-    /* ==========================================================
-       PROPERTY PRICES
-    ========================================================== */
+    roiSection = `
+      <tr>
+        <td style="padding:0 25px 25px;">
 
-    const propertyPrices =
-      pageContent.propertyPrices &&
-      typeof pageContent.propertyPrices ===
-        "object" &&
-      !Array.isArray(
-        pageContent.propertyPrices
-      )
-        ? pageContent.propertyPrices
-        : {};
+          <table
+            role="presentation"
+            width="100%"
+            cellpadding="0"
+            cellspacing="0"
+            border="0"
+          >
+            ${emailSectionTitle("INVESTMENT ASSUMPTIONS")}
 
-    const pricingFactors =
-      Array.isArray(
-        propertyPrices.factors
-      )
-        ? propertyPrices.factors.map(
-            (item) =>
-              safeString(item)
-          )
-        : [];
+            ${investmentRows
+              .map(([label, value], index) =>
+                emailRow(label, value, index % 2 === 0)
+              )
+              .join("")}
+          </table>
 
-    /* ==========================================================
-       CONNECTIVITY
-    ========================================================== */
+          <table
+            role="presentation"
+            width="100%"
+            cellpadding="0"
+            cellspacing="0"
+            border="0"
+          >
+            ${emailSectionTitle("ESTIMATED INVESTMENT RETURNS")}
 
-    const connectivity =
-      pageContent.connectivity &&
-      typeof pageContent.connectivity ===
-        "object" &&
-      !Array.isArray(
-        pageContent.connectivity
-      )
-        ? pageContent.connectivity
-        : {};
+            ${returnRows
+              .map(([label, value], index) => {
+                const highlighted =
+                  label === "Total Profit" ||
+                  label === "Return on Investment";
 
-    const connectivityItems =
-      Array.isArray(
-        connectivity.items
-      )
-        ? connectivity.items.map(
-            (item) => ({
-              title:
-                safeString(
-                  item?.title
-                ),
+                return `
+                  <tr
+                    style="
+                      background:${
+                        highlighted
+                          ? "#eef4ef"
+                          : index % 2 === 0
+                            ? "#f8f6f1"
+                            : "#ffffff"
+                      };
+                    "
+                  >
+                    <td
+                      width="55%"
+                      style="
+                        padding:13px 10px;
+                        color:#59665d;
+                        font-size:12px;
+                        line-height:19px;
+                        border-bottom:1px solid #e4e9e2;
+                      "
+                    >
+                      ${escapeHtml(label)}
+                    </td>
 
-              subtitle:
-                safeString(
-                  item?.subtitle
-                ),
-            })
-          )
-        : [];
-
-    /* ==========================================================
-       LIFESTYLE
-    ========================================================== */
-
-    const lifestyle =
-      pageContent.lifestyle &&
-      typeof pageContent.lifestyle ===
-        "object" &&
-      !Array.isArray(
-        pageContent.lifestyle
-      )
-        ? pageContent.lifestyle
-        : {};
-
-    /*
-     * lifestyle.description is rich-text compatible.
-     *
-     * groups[].description remains plain text.
-     */
-    const lifestyleGroups =
-      Array.isArray(
-        lifestyle.groups
-      )
-        ? lifestyle.groups.map(
-            (group) => ({
-              title:
-                safeString(
-                  group?.title
-                ),
-
-              description:
-                safeString(
-                  group?.description
-                ),
-
-              items:
-                Array.isArray(
-                  group?.items
-                )
-                  ? group.items.map(
-                      (item) =>
-                        safeString(
-                          item
-                        )
-                    )
-                  : [],
-            })
-          )
-        : [];
-
-    /* ==========================================================
-       WHY BUY
-    ========================================================== */
-
-    const whyBuy =
-      pageContent.whyBuy &&
-      typeof pageContent.whyBuy ===
-        "object" &&
-      !Array.isArray(
-        pageContent.whyBuy
-      )
-        ? pageContent.whyBuy
-        : {};
-
-    /*
-     * whyBuy.description is rich-text compatible.
-     *
-     * reasons[].description remains plain text.
-     */
-    const whyBuyReasons =
-      Array.isArray(
-        whyBuy.reasons
-      )
-        ? whyBuy.reasons.map(
-            (item) => ({
-              title:
-                safeString(
-                  item?.title
-                ),
-
-              description:
-                safeString(
-                  item?.description
-                ),
-            })
-          )
-        : [];
-
-    /* ==========================================================
-       NEARBY
-    ========================================================== */
-
-    const nearby =
-      pageContent.nearby &&
-      typeof pageContent.nearby ===
-        "object" &&
-      !Array.isArray(
-        pageContent.nearby
-      )
-        ? pageContent.nearby
-        : {};
-
-    /* ==========================================================
-       FAQ
-    ========================================================== */
-
-    const faq =
-      pageContent.faq &&
-      typeof pageContent.faq ===
-        "object" &&
-      !Array.isArray(
-        pageContent.faq
-      )
-        ? pageContent.faq
-        : {};
-
-    /*
-     * faq.items[].answer is rich-text compatible.
-     *
-     * HTML is intentionally preserved.
-     */
-    const faqItems =
-      Array.isArray(
-        faq.items
-      )
-        ? faq.items.map(
-            (item) => ({
-              question:
-                safeString(
-                  item?.question
-                ),
-
-              answer:
-                safeString(
-                  item?.answer
-                ),
-            })
-          )
-        : [];
-
-    /* ==========================================================
-       CUSTOM SECTIONS
-    ========================================================== */
-
-    const sections =
-      Array.isArray(
-        pageContent.sections
-      )
-        ? pageContent.sections
-            .map(
-              (section) => ({
-                id:
-                  safeString(
-                    section?.id
-                  ),
-
-                type:
-                  safeString(
-                    section?.type
-                  ) ||
-                  "richText",
-
-                enabled:
-                  safeBoolean(
-                    section?.enabled,
-                    true
-                  ),
-
-                eyebrow:
-                  safeString(
-                    section?.eyebrow
-                  ),
-
-                title:
-                  safeString(
-                    section?.title
-                  ),
-
-                subtitle:
-                  safeString(
-                    section?.subtitle
-                  ),
-
-                content:
-                  safeString(
-                    section?.content
-                  ),
-
-                image:
-                  safeString(
-                    section?.image
-                  ),
-
-                imagePosition:
-                  safeString(
-                    section?.imagePosition
-                  ),
+                    <td
+                      align="right"
+                      style="
+                        padding:13px 10px;
+                        color:${highlighted ? BRAND.green : BRAND.text};
+                        font-size:${highlighted ? "15px" : "12px"};
+                        font-weight:${highlighted ? "bold" : "normal"};
+                        line-height:19px;
+                        overflow-wrap:anywhere;
+                        border-bottom:1px solid #e4e9e2;
+                      "
+                    >
+                      ${value}
+                    </td>
+                  </tr>
+                `;
               })
-            )
-            .filter(
-              (section) =>
-                section.id
-            )
-        : [];
-
-    /* ==========================================================
-       COMPLETE CUSTOM PAGE CONTENT
-
-       IMPORTANT:
-
-       Advisor CTA is intentionally omitted because it is static.
-
-       All other editable/custom sections are included.
-
-       Rich-text HTML is preserved because every rich-text
-       field is passed through safeString() only.
-    ========================================================== */
-
-    const cleanPageContent = {
-      /* ========================================================
-         HERO
-      ======================================================== */
-
-      hero: {
-        eyebrow:
-          safeString(
-            hero.eyebrow
-          ),
-
-        title:
-          safeString(
-            hero.title
-          ),
-
-        description:
-          safeString(
-            hero.description
-          ),
-
-        image:
-          safeString(
-            hero.image
-          ),
-
-        locationLabel:
-          safeString(
-            hero.locationLabel
-          ),
-
-        whyTitle:
-          safeString(
-            hero.whyTitle
-          ),
-
-        whyDescription:
-          safeString(
-            hero.whyDescription
-          ),
-
-        benefits,
-
-        mobileBenefits,
-
-        primaryCtaText:
-          safeString(
-            hero.primaryCtaText
-          ),
-
-        primaryCtaLink:
-          safeString(
-            hero.primaryCtaLink
-          ),
-
-        secondaryCtaText:
-          safeString(
-            hero.secondaryCtaText
-          ),
-
-        secondaryCtaLink:
-          safeString(
-            hero.secondaryCtaLink
-          ),
-
-        footerEyebrow:
-          safeString(
-            hero.footerEyebrow
-          ),
-
-        footerText:
-          safeString(
-            hero.footerText
-          ),
-      },
-
-      /* ========================================================
-         ABOUT
-      ======================================================== */
-
-      about: {
-        enabled:
-          about.enabled === false
-            ? false
-            : true,
-
-        eyebrow:
-          safeString(
-            about.eyebrow
-          ),
-
-        title:
-          safeString(
-            about.title
-          ),
-
-        /*
-         * RICH TEXT COMPATIBLE
-         */
-        content:
-          safeString(
-            about.content
-          ),
-
-        image:
-          safeString(
-            about.image
-          ),
-
-        highlights,
-
-        marketEyebrow:
-          safeString(
-            about.marketEyebrow
-          ),
-
-        marketTitle:
-          safeString(
-            about.marketTitle
-          ),
-
-        /*
-         * RICH TEXT COMPATIBLE
-         */
-        marketDescription:
-          safeString(
-            about.marketDescription
-          ),
-
-        marketInsights,
-
-        perspectiveEyebrow:
-          safeString(
-            about.perspectiveEyebrow
-          ),
-
-        perspectiveQuote:
-          safeString(
-            about.perspectiveQuote
-          ),
-      },
-
-      /* ========================================================
-         REAL ESTATE TYPES
-      ======================================================== */
-
-      realEstateTypes: {
-        eyebrow:
-          safeString(
-            realEstateTypes.eyebrow
-          ),
-
-        title:
-          safeString(
-            realEstateTypes.title
-          ),
-
-        /*
-         * RICH TEXT COMPATIBLE
-         */
-        description:
-          safeString(
-            realEstateTypes.description
-          ),
-
-        /*
-         * cards[].description is also
-         * RICH TEXT COMPATIBLE.
-         */
-        cards:
-          realEstateCards,
-      },
-
-      /* ========================================================
-         PROPERTY PRICES
-      ======================================================== */
-
-      propertyPrices: {
-        eyebrow:
-          safeString(
-            propertyPrices.eyebrow
-          ),
-
-        title:
-          safeString(
-            propertyPrices.title
-          ),
-
-        /*
-         * RICH TEXT COMPATIBLE
-         */
-        description:
-          safeString(
-            propertyPrices.description
-          ),
-
-        ctaText:
-          safeString(
-            propertyPrices.ctaText
-          ),
-
-        ctaLink:
-          safeString(
-            propertyPrices.ctaLink
-          ),
-
-        factorsTitle:
-          safeString(
-            propertyPrices.factorsTitle
-          ),
-
-        factors:
-          pricingFactors,
-
-        currentPricingTitle:
-          safeString(
-            propertyPrices.currentPricingTitle
-          ),
-
-        currentPricingDescription:
-          safeString(
-            propertyPrices.currentPricingDescription
-          ),
-      },
-
-      /* ========================================================
-         CONNECTIVITY
-      ======================================================== */
-
-      connectivity: {
-        eyebrow:
-          safeString(
-            connectivity.eyebrow
-          ),
-
-        title:
-          safeString(
-            connectivity.title
-          ),
-
-        /*
-         * RICH TEXT COMPATIBLE
-         */
-        description:
-          safeString(
-            connectivity.description
-          ),
-
-        image:
-          safeString(
-            connectivity.image
-          ),
-
-        items:
-          connectivityItems,
-
-        advantageEyebrow:
-          safeString(
-            connectivity.advantageEyebrow
-          ),
-
-        advantageTitle:
-          safeString(
-            connectivity.advantageTitle
-          ),
-      },
-
-      /* ========================================================
-         LIFESTYLE
-      ======================================================== */
-
-      lifestyle: {
-        eyebrow:
-          safeString(
-            lifestyle.eyebrow
-          ),
-
-        title:
-          safeString(
-            lifestyle.title
-          ),
-
-        /*
-         * RICH TEXT COMPATIBLE
-         */
-        description:
-          safeString(
-            lifestyle.description
-          ),
-
-        /*
-         * groups[].description remains plain text.
-         */
-        groups:
-          lifestyleGroups,
-      },
-
-      /* ========================================================
-         WHY BUY
-      ======================================================== */
-
-      whyBuy: {
-        eyebrow:
-          safeString(
-            whyBuy.eyebrow
-          ),
-
-        title:
-          safeString(
-            whyBuy.title
-          ),
-
-        /*
-         * RICH TEXT COMPATIBLE
-         */
-        description:
-          safeString(
-            whyBuy.description
-          ),
-
-        /*
-         * reasons[].description remains plain text.
-         */
-        reasons:
-          whyBuyReasons,
-      },
-
-      /* ========================================================
-         NEARBY
-      ======================================================== */
-
-      nearby: {
-        eyebrow:
-          safeString(
-            nearby.eyebrow
-          ),
-
-        title:
-          safeString(
-            nearby.title
-          ),
-
-        /*
-         * RICH TEXT COMPATIBLE
-         */
-        description:
-          safeString(
-            nearby.description
-          ),
-      },
-
-      /* ========================================================
-         FAQ
-      ======================================================== */
-
-      faq: {
-        eyebrow:
-          safeString(
-            faq.eyebrow
-          ),
-
-        title:
-          safeString(
-            faq.title
-          ),
-
-        description:
-          safeString(
-            faq.description
-          ),
-
-        /*
-         * faq.items[].answer is RICH TEXT COMPATIBLE.
-         */
-        items:
-          faqItems,
-      },
-
-      /* ========================================================
-         CUSTOM SECTIONS
-      ======================================================== */
-
-      sections,
-    };
-
-    /* ==========================================================
-       SAVE
-
-       pageContent is the complete custom override layer.
-
-       Static/default content remains inside public components.
-    ========================================================== */
-
-    location.pageContent =
-      cleanPageContent;
-
-    await location.save();
-
-    /* ==========================================================
-       FETCH FRESH DOCUMENT
-
-       Return exactly what MongoDB has persisted.
-    ========================================================== */
-
-    const savedLocation =
-      await Location.findById(
-        locationId
-      ).lean();
-
-    if (!savedLocation) {
-      return res.status(404).json({
-        success: false,
-        message:
-          "Location could not be retrieved after saving ❌",
-      });
-    }
-
-    /* ==========================================================
-       SUCCESS
-    ========================================================== */
-
-    return res.status(200).json({
-      success: true,
-      message:
-        "Location page content saved successfully ✅",
-      location:
-        savedLocation,
-    });
-  } catch (err) {
+              .join("")}
+          </table>
+
+          <p
+            style="
+              margin:12px 0 0;
+              color:#888b84;
+              font-size:10px;
+              line-height:17px;
+            "
+          >
+            Figures are estimates supplied by the calculator and do not
+            guarantee investment performance or future returns.
+          </p>
+
+        </td>
+      </tr>
+    `;
+  }
+
+  const heading = isROI
+    ? "New Investment Enquiry"
+    : "You've Received a New Lead";
+
+  const description = isROI
+    ? "A visitor has completed the Property Bouquet investment ROI calculator and submitted their contact details."
+    : "A new enquiry has been received through the Property Bouquet website. Review the details below and follow up with the customer.";
+
+  const whatsappUrl = createWhatsAppUrl(
+    phone,
+    `Hello ${name}, thank you for your enquiry with Property Bouquet.`
+  );
+
+  const content = `
+    <!-- INTRODUCTION -->
+
+    <tr>
+      <td style="padding:30px 25px 15px;">
+
+        <p
+          style="
+            margin:0 0 10px;
+            color:#a07a3d;
+            font-size:10px;
+            font-weight:bold;
+            letter-spacing:2px;
+            text-transform:uppercase;
+          "
+        >
+          ${isROI ? "INVESTMENT ENQUIRY" : "NEW WEBSITE ENQUIRY"}
+        </p>
+
+        <h1
+          style="
+            margin:0;
+            color:${BRAND.green};
+            font-size:24px;
+            line-height:33px;
+            font-weight:bold;
+          "
+        >
+          ${heading}
+        </h1>
+
+        <p
+          style="
+            margin:13px 0 0;
+            color:#6e756f;
+            font-size:13px;
+            line-height:23px;
+          "
+        >
+          ${description}
+        </p>
+
+      </td>
+    </tr>
+
+    <!-- CUSTOMER SUMMARY -->
+
+    <tr>
+      <td style="padding:10px 25px 25px;">
+
+        <table
+          role="presentation"
+          width="100%"
+          cellpadding="0"
+          cellspacing="0"
+          border="0"
+          style="
+            border:1px solid ${BRAND.border};
+            border-radius:6px;
+            overflow:hidden;
+          "
+        >
+
+          <tr>
+            <td
+              style="
+                padding:16px;
+                background:${BRAND.ivory};
+                border-bottom:1px solid ${BRAND.border};
+              "
+            >
+
+              <p
+                style="
+                  margin:0 0 6px;
+                  color:#88877e;
+                  font-size:10px;
+                  letter-spacing:1.5px;
+                  text-transform:uppercase;
+                "
+              >
+                CUSTOMER
+              </p>
+
+              <p
+                style="
+                  margin:0;
+                  color:${BRAND.green};
+                  font-size:19px;
+                  font-weight:bold;
+                  line-height:27px;
+                  overflow-wrap:anywhere;
+                "
+              >
+                ${safeName}
+              </p>
+
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:5px 10px;">
+
+              <table
+                role="presentation"
+                width="100%"
+                cellpadding="0"
+                cellspacing="0"
+                border="0"
+              >
+                ${leadRows}
+              </table>
+
+            </td>
+          </tr>
+
+        </table>
+
+      </td>
+    </tr>
+
+    ${roiSection}
+
+    <!-- FOLLOW-UP ACTIONS -->
+
+    <tr>
+      <td
+        align="center"
+        style="padding:0 20px 30px;"
+      >
+
+        <p
+          style="
+            margin:0 0 12px;
+            color:#59665d;
+            font-size:12px;
+            line-height:20px;
+          "
+        >
+          Ready to follow up? Contact the customer directly.
+        </p>
+
+        ${
+          normalizedPhone
+            ? actionButton(
+                `tel:+91${normalizedPhone}`,
+                "CALL CUSTOMER",
+                BRAND.gold,
+                "#17251f"
+              )
+            : ""
+        }
+
+        ${
+          whatsappUrl
+            ? actionButton(
+                whatsappUrl,
+                "WHATSAPP CUSTOMER",
+                BRAND.whatsapp,
+                "#ffffff"
+              )
+            : ""
+        }
+
+      </td>
+    </tr>
+  `;
+
+  return emailShell({
+    title: `${heading} | Property Bouquet`,
+    preheader: `${heading}: ${name} — ${property || "General Enquiry"}`,
+    content,
+  });
+};
+
+// =========================================================
+// CUSTOMER CONFIRMATION EMAIL
+// =========================================================
+
+const buildCustomerEmail = ({
+  name,
+  phone,
+  property,
+  leadType,
+}) => {
+  const safeName = escapeHtml(name);
+  const safePhone = escapeHtml(phone);
+  const safeProperty = escapeHtml(property || "General Enquiry");
+  const safeLeadType = escapeHtml(leadType);
+
+  const whatsappUrl = createWhatsAppUrl(
+    BRAND.phone,
+    "Hello Property Bouquet, I would like to know more about your properties."
+  );
+
+  const content = `
+    <!-- THANK YOU MESSAGE -->
+
+    <tr>
+      <td style="padding:35px 25px 15px;">
+
+        <p
+          style="
+            margin:0 0 12px;
+            color:#a07a3d;
+            font-size:10px;
+            font-weight:bold;
+            letter-spacing:2px;
+            text-transform:uppercase;
+          "
+        >
+          THANK YOU FOR CONNECTING WITH US
+        </p>
+
+        <h1
+          style="
+            margin:0;
+            color:${BRAND.green};
+            font-size:26px;
+            line-height:36px;
+            font-weight:bold;
+          "
+        >
+          Thank you, ${safeName}.
+        </h1>
+
+        <p
+          style="
+            margin:17px 0 0;
+            color:#616b63;
+            font-size:14px;
+            line-height:25px;
+          "
+        >
+          We've successfully received your enquiry. Thank you for
+          considering Property Bouquet for your real estate requirements.
+        </p>
+
+        <p
+          style="
+            margin:10px 0 0;
+            color:#616b63;
+            font-size:14px;
+            line-height:25px;
+          "
+        >
+          Our team will review your requirements and get in touch with you
+          to assist you with the next steps.
+        </p>
+
+      </td>
+    </tr>
+
+    <!-- ENQUIRY SUMMARY -->
+
+    <tr>
+      <td style="padding:15px 25px 25px;">
+
+        <table
+          role="presentation"
+          width="100%"
+          cellpadding="0"
+          cellspacing="0"
+          border="0"
+          style="
+            background:${BRAND.ivory};
+            border:1px solid ${BRAND.border};
+            border-radius:7px;
+          "
+        >
+
+          <tr>
+            <td style="padding:19px 18px 12px;">
+
+              <p
+                style="
+                  margin:0;
+                  color:#9b7944;
+                  font-size:10px;
+                  font-weight:bold;
+                  letter-spacing:1.5px;
+                "
+              >
+                YOUR ENQUIRY SUMMARY
+              </p>
+
+            </td>
+          </tr>
+
+          <tr>
+            <td
+              style="
+                padding:10px 18px;
+                border-bottom:1px solid #e5ded2;
+              "
+            >
+
+              <p
+                style="
+                  margin:0 0 5px;
+                  color:#85857b;
+                  font-size:11px;
+                "
+              >
+                Enquiry Type
+              </p>
+
+              <p
+                style="
+                  margin:0;
+                  color:${BRAND.green};
+                  font-size:13px;
+                  line-height:20px;
+                  font-weight:bold;
+                "
+              >
+                ${safeLeadType}
+              </p>
+
+            </td>
+          </tr>
+
+          <tr>
+            <td
+              style="
+                padding:12px 18px;
+                border-bottom:1px solid #e5ded2;
+              "
+            >
+
+              <p
+                style="
+                  margin:0 0 5px;
+                  color:#85857b;
+                  font-size:11px;
+                "
+              >
+                Property / Requirement
+              </p>
+
+              <p
+                style="
+                  margin:0;
+                  color:${BRAND.green};
+                  font-size:13px;
+                  line-height:21px;
+                  overflow-wrap:anywhere;
+                "
+              >
+                ${safeProperty}
+              </p>
+
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:12px 18px 17px;">
+
+              <p
+                style="
+                  margin:0 0 5px;
+                  color:#85857b;
+                  font-size:11px;
+                "
+              >
+                Contact Number
+              </p>
+
+              <p
+                style="
+                  margin:0;
+                  color:${BRAND.green};
+                  font-size:13px;
+                  line-height:20px;
+                "
+              >
+                ${safePhone}
+              </p>
+
+            </td>
+          </tr>
+
+        </table>
+
+      </td>
+    </tr>
+
+    <!-- CONTACT BUTTONS -->
+
+    <tr>
+      <td
+        align="center"
+        style="padding:0 20px 30px;"
+      >
+
+        <p
+          style="
+            margin:0 0 13px;
+            color:#616b63;
+            font-size:13px;
+            line-height:22px;
+          "
+        >
+          Need assistance? Our team is just a call or message away.
+        </p>
+
+        ${actionButton(
+          `tel:${BRAND.phone}`,
+          "CALL OUR TEAM",
+          BRAND.green
+        )}
+
+        ${
+          whatsappUrl
+            ? actionButton(
+                whatsappUrl,
+                "WHATSAPP US",
+                BRAND.whatsapp
+              )
+            : ""
+        }
+
+        <p
+          style="
+            margin:20px 0 0;
+            color:#616b63;
+            font-size:13px;
+            line-height:23px;
+          "
+        >
+          Warm regards,<br>
+          <strong style="color:${BRAND.green};">
+            Team Property Bouquet
+          </strong>
+        </p>
+
+      </td>
+    </tr>
+  `;
+
+  return emailShell({
+    title: "We've Received Your Enquiry | Property Bouquet",
+    preheader:
+      "Thank you for contacting Property Bouquet. Your enquiry has been received.",
+    content,
+  });
+};
+
+// =========================================================
+// EMAIL DELIVERY HELPER
+// =========================================================
+
+const sendEmailSafely = async ({
+  to,
+  subject,
+  html,
+  label,
+}) => {
+  if (!process.env.RESEND_API_KEY) {
     console.error(
-      "UPDATE LOCATION PAGE CONTENT ERROR:",
-      err
+      `${label}: RESEND_API_KEY is not configured.`
     );
 
-    /* ==========================================================
-       MONGOOSE VALIDATION ERROR
-    ========================================================== */
+    return false;
+  }
 
-    if (
-      err.name ===
-      "ValidationError"
-    ) {
+  try {
+    const result = await resend.emails.send({
+      from: `Property Bouquet <${BRAND.email}>`,
+      to,
+      subject,
+      html,
+    });
+
+    if (result?.error) {
+      console.error(`${label}:`, result.error);
+      return false;
+    }
+
+    return true;
+  } catch (error) {
+    console.error(
+      `${label}:`,
+      error?.message || error
+    );
+
+    return false;
+  }
+};
+
+// =========================================================
+// CREATE LEAD
+// =========================================================
+
+exports.createLead = async (req, res) => {
+  try {
+    const {
+      name,
+      phone,
+      email,
+      property,
+      source,
+      leadType,
+      roiDetails,
+      pageUrl,
+      pagePath,
+      pageTitle,
+    } = req.body || {};
+
+    // -----------------------------------------------------
+    // BASIC VALIDATION
+    // -----------------------------------------------------
+
+    if (typeof name !== "string" || !name.trim()) {
       return res.status(400).json({
         success: false,
-        message:
-          "Location page content validation failed ❌",
-        error:
-          err.message,
+        message: "Name is required",
       });
     }
 
-    /* ==========================================================
-       INVALID OBJECT ID
-    ========================================================== */
-
-    if (
-      err.name ===
-      "CastError"
-    ) {
+    if (typeof phone !== "string" || !phone.trim()) {
       return res.status(400).json({
         success: false,
-        message:
-          "Invalid location ID ❌",
+        message: "Phone number is required",
       });
     }
 
-    /* ==========================================================
-       GENERAL ERROR
-    ========================================================== */
+    const cleanName = name.trim();
+
+    if (cleanName.length > 150) {
+      return res.status(400).json({
+        success: false,
+        message: "Name must not exceed 150 characters",
+      });
+    }
+
+    // Accept an Indian mobile number with an optional +91 or 91 prefix.
+    const cleanPhone = normalizeIndianPhone(phone);
+
+    if (!cleanPhone) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid Indian mobile number",
+      });
+    }
+
+    // -----------------------------------------------------
+    // EMAIL VALIDATION
+    // -----------------------------------------------------
+
+    const cleanEmail =
+      typeof email === "string"
+        ? email.trim().toLowerCase()
+        : "";
+
+    if (cleanEmail.length > 254) {
+      return res.status(400).json({
+        success: false,
+        message: "Email address is too long",
+      });
+    }
+
+    if (
+      cleanEmail &&
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid email address",
+      });
+    }
+
+    // -----------------------------------------------------
+    // NORMALIZE INPUT VALUES
+    // -----------------------------------------------------
+
+    const cleanProperty = cleanString(property, 500);
+
+    const cleanSource =
+      cleanString(source, 200) || "Website";
+
+    const cleanLeadType =
+      cleanString(leadType, 100) || "General";
+
+    const cleanPageUrl = cleanString(pageUrl, 2000);
+    const cleanPagePath = cleanString(pagePath, 1000);
+    const cleanPageTitle = cleanString(pageTitle, 500);
+
+    const cleanRoiDetails =
+      roiDetails &&
+      typeof roiDetails === "object" &&
+      !Array.isArray(roiDetails)
+        ? roiDetails
+        : {};
+
+    // -----------------------------------------------------
+    // DUPLICATE CHECK
+    // Same phone, property and lead type within 10 minutes.
+    // -----------------------------------------------------
+
+    const existing = await Lead.findOne({
+      phone: cleanPhone,
+      property: cleanProperty,
+      leadType: cleanLeadType,
+      createdAt: {
+        $gte: new Date(Date.now() - 10 * 60 * 1000),
+      },
+    });
+
+    if (existing) {
+      return res.status(200).json({
+        success: true,
+        duplicate: true,
+        message: "Lead already submitted recently",
+      });
+    }
+
+    // -----------------------------------------------------
+    // SAVE LEAD BEFORE ATTEMPTING EMAIL DELIVERY
+    // -----------------------------------------------------
+
+    const lead = await Lead.create({
+      name: cleanName,
+      phone: cleanPhone,
+      email: cleanEmail,
+      property: cleanProperty,
+      source: cleanSource,
+      leadType: cleanLeadType,
+      pageUrl: cleanPageUrl,
+      pagePath: cleanPagePath,
+      pageTitle: cleanPageTitle,
+      priority: "Warm",
+      roiDetails: cleanRoiDetails,
+    });
+
+    // -----------------------------------------------------
+    // ADMIN NOTIFICATION EMAIL
+    // -----------------------------------------------------
+
+    const isROI = cleanLeadType === "ROI Calculator";
+
+    await sendEmailSafely({
+      to: BRAND.notificationEmail,
+
+      subject: isROI
+        ? `New Investment Enquiry | ${cleanName}`
+        : `New Website Lead | ${cleanProperty || "General Enquiry"}`,
+
+      html: buildAdminEmail({
+        name: cleanName,
+        phone: cleanPhone,
+        email: cleanEmail,
+        property: cleanProperty,
+        source: cleanSource,
+        leadType: cleanLeadType,
+        pageUrl: cleanPageUrl,
+        pagePath: cleanPagePath,
+        pageTitle: cleanPageTitle,
+        roiDetails: cleanRoiDetails,
+        createdAt: lead.createdAt || new Date(),
+      }),
+
+      label: "Admin notification email failed",
+    });
+
+    // -----------------------------------------------------
+    // CUSTOMER CONFIRMATION EMAIL
+    // Sent only when a valid email address is supplied.
+    // -----------------------------------------------------
+
+    if (cleanEmail) {
+      await sendEmailSafely({
+        to: cleanEmail,
+
+        subject: "We've Received Your Enquiry | Property Bouquet",
+
+        html: buildCustomerEmail({
+          name: cleanName,
+          phone: cleanPhone,
+          property: cleanProperty,
+          leadType: cleanLeadType,
+        }),
+
+        label: "Customer confirmation email failed",
+      });
+    }
+
+    // -----------------------------------------------------
+    // SUCCESS RESPONSE
+    // -----------------------------------------------------
+
+    return res.status(201).json({
+      success: true,
+      data: lead,
+    });
+  } catch (error) {
+    console.error(
+      "CREATE LEAD ERROR:",
+      error?.message || error
+    );
 
     return res.status(500).json({
       success: false,
-      message:
-        err.message ||
-        "Unable to save location page content ❌",
+      message: "Failed to create lead",
     });
   }
 };
+
+// =========================================================
+// GET LEADS
+// =========================================================
+
+exports.getLeads = async (req, res) => {
+  try {
+    const leads = await Lead.find()
+      .populate("assignedTo", "name email")
+      .sort({ createdAt: -1 });
+
+    return res.json({
+      success: true,
+      data: leads,
+    });
+  } catch (error) {
+    console.error(
+      "GET LEADS ERROR:",
+      error?.message || error
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch leads",
+    });
+  }
+};
+
+// =========================================================
+// UPDATE LEAD
+// =========================================================
+
+exports.updateLead = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const { notes } = body;
+
+    const lead = await Lead.findById(req.params.id);
+
+    if (!lead) {
+      return res.status(404).json({
+        success: false,
+        message: "Lead not found",
+      });
+    }
+
+    // Only allow intended, editable lead fields.
+    // Do not allow the request to overwrite arbitrary
+    // internal fields such as _id or createdAt.
+
+    const allowedFields = [
+      "name",
+      "phone",
+      "email",
+      "property",
+      "source",
+      "leadType",
+      "status",
+      "priority",
+      "assignedTo",
+      "pageUrl",
+      "pagePath",
+      "pageTitle",
+      "roiDetails",
+    ];
+
+    const updates = {};
+
+    for (const field of allowedFields) {
+      if (Object.prototype.hasOwnProperty.call(body, field)) {
+        updates[field] = body[field];
+      }
+    }
+
+    // -----------------------------------------------------
+    // NORMALIZE BASIC EDITABLE FIELDS
+    // -----------------------------------------------------
+
+    if (Object.prototype.hasOwnProperty.call(updates, "name")) {
+      if (
+        typeof updates.name !== "string" ||
+        !updates.name.trim() ||
+        updates.name.trim().length > 150
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid name",
+        });
+      }
+
+      updates.name = updates.name.trim();
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates, "phone")) {
+      const normalizedPhone = normalizeIndianPhone(
+        updates.phone
+      );
+
+      if (!normalizedPhone) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid Indian mobile number",
+        });
+      }
+
+      updates.phone = normalizedPhone;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates, "email")) {
+      const updatedEmail =
+        typeof updates.email === "string"
+          ? updates.email.trim().toLowerCase()
+          : "";
+
+      if (
+        updatedEmail.length > 254 ||
+        (updatedEmail &&
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(updatedEmail))
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid email address",
+        });
+      }
+
+      updates.email = updatedEmail;
+    }
+
+    for (const field of [
+      "property",
+      "source",
+      "leadType",
+      "pageUrl",
+      "pagePath",
+      "pageTitle",
+    ]) {
+      if (Object.prototype.hasOwnProperty.call(updates, field)) {
+        if (typeof updates[field] !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: `Invalid ${field}`,
+          });
+        }
+
+        const limits = {
+          property: 500,
+          source: 200,
+          leadType: 100,
+          pageUrl: 2000,
+          pagePath: 1000,
+          pageTitle: 500,
+        };
+
+        updates[field] = updates[field]
+          .trim()
+          .slice(0, limits[field]);
+      }
+    }
+
+    // -----------------------------------------------------
+    // AUTOMATIC PRIORITY
+    // -----------------------------------------------------
+
+    if (updates.status) {
+      switch (updates.status) {
+        case "Interested":
+        case "Visit":
+        case "Closed":
+          updates.priority = "Hot";
+          break;
+
+        case "Not Interested":
+          updates.priority = "Cold";
+          break;
+
+        case "New":
+          updates.priority = "Warm";
+          break;
+
+        default:
+          // Do not infer a priority for an unknown status.
+          break;
+      }
+    }
+
+    Object.assign(lead, updates);
+
+    // -----------------------------------------------------
+    // NOTES
+    // -----------------------------------------------------
+
+    if (notes !== undefined) {
+      if (typeof notes !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Notes must be text",
+        });
+      }
+
+      const cleanNotes = notes.trim();
+
+      if (cleanNotes.length > 5000) {
+        return res.status(400).json({
+          success: false,
+          message: "Notes must not exceed 5000 characters",
+        });
+      }
+
+      if (!cleanNotes) {
+        lead.notes = [];
+      } else {
+        lead.notes.push({
+          text: cleanNotes,
+          addedBy: req.user?._id || null,
+        });
+      }
+    }
+
+    await lead.save();
+
+    return res.json({
+      success: true,
+      data: lead,
+    });
+  } catch (error) {
+    console.error(
+      "UPDATE LEAD ERROR:",
+      error?.message || error
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update lead",
+    });
+  }
+};
+
+// =========================================================
+// DELETE LEAD
+// =========================================================
+
+exports.deleteLead = async (req, res) => {
+  try {
+    const lead = await Lead.findByIdAndDelete(req.params.id);
+
+    if (!lead) {
+      return res.status(404).json({
+        success: false,
+        message: "Lead not found",
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Lead deleted",
+    });
+  } catch (error) {
+    console.error(
+      "DELETE LEAD ERROR:",
+      error?.message || error
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Delete failed",
+    });
+  }
+};
+
+// =========================================================
+// LEADRAT CRM: BUILD WEBSITE INTEGRATION PAYLOAD
+// =========================================================
+
+const getIndiaSubmissionParts = (dateValue) => {
+  const date = new Date(dateValue || Date.now());
+  const dateParts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "2-digit",
+    year: "2-digit",
+  }).formatToParts(date);
+  const timeParts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+
+  const getPart = (parts, type) => parts.find((part) => part.type === type)?.value || "";
+
+  return {
+    submittedDate: `${getPart(dateParts, "day")}-${getPart(dateParts, "month")}-${getPart(dateParts, "year")}`,
+    submittedTime: `${getPart(timeParts, "hour")}:${getPart(timeParts, "minute")}:${getPart(timeParts, "second")}`,
+  };
+};
+
+const buildLeadratWebsitePayload = (lead) => {
+  const roi = lead.roiDetails || {};
+  const latestNote = Array.isArray(lead.notes) && lead.notes.length
+    ? cleanString(lead.notes[lead.notes.length - 1]?.text, 2000)
+    : "";
+  const { submittedDate, submittedTime } = getIndiaSubmissionParts(lead.createdAt || new Date());
+
+  return {
+    name: cleanString(lead.name, 150),
+    state: "",
+    city: "",
+    location: cleanString(roi.location, 250),
+    budget: "",
+    notes: latestNote,
+    email: cleanString(lead.email, 254),
+    countryCode: "91",
+    mobile: normalizeIndianPhone(lead.phone),
+    project: cleanString(lead.property, 500),
+    property: cleanString(lead.property, 500),
+    leadExpectedBudget: "",
+    propertyType: cleanString(roi.propertyType, 100),
+    submittedDate,
+    submittedTime,
+    LeadId: "",
+    subsource: cleanString(lead.source, 200) || "Website",
+    leadStatus: cleanString(lead.status, 100) || "New",
+    callRecordingUrl: "",
+    scheduledDate: "",
+    additionalProperties: {
+      websiteLeadId: String(lead._id),
+      leadType: cleanString(lead.leadType, 100) || "General",
+      source: cleanString(lead.source, 200) || "Website",
+      pageUrl: cleanString(lead.pageUrl, 2000),
+      pagePath: cleanString(lead.pagePath, 1000),
+      pageTitle: cleanString(lead.pageTitle, 500),
+      roiDetails: JSON.stringify(roi),
+    },
+  };
+};
+
+// =========================================================
+// SUPERADMIN: PUSH ONE APPROVED LEAD TO LEADRAT
+// =========================================================
+// This endpoint is intentionally manual. Website enquiries are NEVER
+// pushed to Leadrat automatically when they are created.
+// =========================================================
+
+exports.pushLeadToLeadrat = async (req, res) => {
+  const leadId = req.params.id;
+  const apiKey = process.env.LEADRAT_API_KEY;
+  const endpoint = process.env.LEADRAT_API_URL || "https://connect.leadrat.com/api/v1/integration/Website";
+
+  if (!apiKey) {
+    return res.status(503).json({
+      success: false,
+      message: "Leadrat is not configured. Add LEADRAT_API_KEY to the backend environment and restart the server.",
+    });
+  }
+
+  if (typeof fetch !== "function") {
+    return res.status(500).json({
+      success: false,
+      message: "This server needs Node.js 18 or later for the built-in fetch API.",
+    });
+  }
+
+  try {
+    // Atomic claim prevents two admin clicks/requests from pushing the same
+    // lead at the same time. Failed requests can be retried; uncertain ones cannot.
+    const lead = await Lead.findOneAndUpdate(
+      {
+        _id: leadId,
+        $or: [
+          { leadratSyncStatus: { $exists: false } },
+          { leadratSyncStatus: { $in: ["Pending Review", "Failed"] } },
+        ],
+      },
+      {
+        $set: {
+          leadratSyncStatus: "Sending",
+          leadratLastError: "",
+          leadratLastResponse: null,
+        },
+        $inc: { leadratAttempts: 1 },
+      },
+      { new: true }
+    );
+
+    if (!lead) {
+      const current = await Lead.findById(leadId).select("leadratSyncStatus");
+      if (!current) {
+        return res.status(404).json({ success: false, message: "Lead not found." });
+      }
+
+      return res.status(409).json({
+        success: false,
+        message: current.leadratSyncStatus === "Needs Verification"
+          ? "Leadrat's response was uncertain. Verify the lead inside Leadrat before attempting another push."
+          : `This lead cannot be pushed while its CRM status is ${current.leadratSyncStatus || "unknown"}.`,
+        data: { leadratSyncStatus: current.leadratSyncStatus || "Pending Review" },
+      });
+    }
+
+    const payload = buildLeadratWebsitePayload(lead);
+
+    // Match the API-Key header specified in the forwarded Leadrat email.
+    // The API key is read only from the server environment, never the browser.
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "API-Key": apiKey,
+      },
+      body: JSON.stringify([payload]),
+      signal: AbortSignal.timeout(20000),
+    });
+
+    let responseBody = null;
+    let responseText = "";
+
+    try {
+      responseText = await response.text();
+      responseBody = responseText ? JSON.parse(responseText) : null;
+    } catch {
+      responseBody = null;
+    }
+
+    const responseSummary = {
+      httpStatus: response.status,
+      body: responseText.slice(0, 3000),
+    };
+
+    // The supplied Postman video shows HTTP 200 with
+    // { succeeded: true, data: true }. Accept either explicit success flag.
+    const confirmedSuccess = response.ok && (
+      responseBody?.succeeded === true || responseBody?.data === true
+    );
+
+    if (confirmedSuccess) {
+      const updatedLead = await Lead.findByIdAndUpdate(
+        lead._id,
+        {
+          $set: {
+            leadratSyncStatus: "Sent",
+            leadratSyncedAt: new Date(),
+            leadratLastError: "",
+            leadratLastResponse: responseSummary,
+          },
+        },
+        { new: true }
+      );
+
+      return res.json({
+        success: true,
+        message: "Lead was accepted by the Leadrat integration endpoint.",
+        data: updatedLead,
+      });
+    }
+
+    // A 4xx or an explicit succeeded:false is a definite rejection.
+    // A 5xx may occur after CRM creation, so its outcome must be verified.
+    const explicitClientFailure =
+      (response.status >= 400 && response.status < 500) ||
+      responseBody?.succeeded === false;
+    const needsVerification = !explicitClientFailure;
+    const errorMessage =
+      cleanString(responseBody?.message, 1000) ||
+      cleanString(responseBody?.errors, 1000) ||
+      (needsVerification
+        ? "Leadrat returned an unexpected response. Verify the lead in Leadrat before retrying."
+        : `Leadrat returned HTTP ${response.status}.`);
+
+    await Lead.findByIdAndUpdate(lead._id, {
+      $set: {
+        leadratSyncStatus: needsVerification ? "Needs Verification" : "Failed",
+        leadratLastError: errorMessage,
+        leadratLastResponse: responseSummary,
+      },
+    });
+
+    return res.status(explicitClientFailure ? 502 : 202).json({
+      success: false,
+      message: errorMessage,
+      data: {
+        leadratSyncStatus: needsVerification ? "Needs Verification" : "Failed",
+      },
+    });
+  } catch (error) {
+    console.error("LEADRAT PUSH ERROR:", error?.message || error);
+
+    // A timeout/network error may happen after Leadrat has already created
+    // the lead. Do not offer a blind retry that could create a duplicate.
+    try {
+      await Lead.findByIdAndUpdate(leadId, {
+        $set: {
+          leadratSyncStatus: "Needs Verification",
+          leadratLastError: "The request did not return a definitive result. Check Leadrat before retrying.",
+        },
+      });
+    } catch (saveError) {
+      console.error("LEADRAT STATUS SAVE ERROR:", saveError?.message || saveError);
+    }
+
+    return res.status(202).json({
+      success: false,
+      message: "The Leadrat request outcome is uncertain. Check Leadrat before trying again to avoid a duplicate lead.",
+      data: { leadratSyncStatus: "Needs Verification" },
+    });
+  }
+};
+
+// =========================================================
+// SUPERADMIN: REJECT A LEAD SO IT IS NOT SENT TO LEADRAT
+// =========================================================
+
+exports.rejectLeadFromLeadrat = async (req, res) => {
+  try {
+    const lead = await Lead.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        $or: [
+          { leadratSyncStatus: { $exists: false } },
+          { leadratSyncStatus: { $in: ["Pending Review", "Failed"] } },
+        ],
+      },
+      {
+        $set: {
+          leadratSyncStatus: "Rejected",
+          leadratLastError: "",
+        },
+      },
+      { new: true }
+    );
+
+    if (lead) {
+      return res.json({ success: true, message: "Lead rejected. It will not be sent to Leadrat.", data: lead });
+    }
+
+    const existing = await Lead.findById(req.params.id).select("leadratSyncStatus");
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Lead not found." });
+    }
+
+    return res.status(409).json({
+      success: false,
+      message: `This lead cannot be rejected while its CRM status is ${existing.leadratSyncStatus || "unknown"}.`,
+    });
+  } catch (error) {
+    console.error("REJECT LEAD ERROR:", error?.message || error);
+    return res.status(500).json({ success: false, message: "Could not reject this lead." });
+  }
+};
+
