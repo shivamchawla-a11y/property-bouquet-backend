@@ -1,8 +1,63 @@
 const { createAssistantStream } = require("../services/assistantService");
+const AssistantSession = require("../models/AssistantSession");
 
 const MAX_MESSAGES = 12;
 const MAX_MESSAGE_LENGTH = 1600;
 const MAX_TOTAL_INPUT_LENGTH = 10000;
+const MAX_RESPONSES_PER_VISITOR = 5;
+const SESSION_TTL_DAYS = 30;
+
+function isValidVisitorId(value) {
+  return typeof value === "string" && /^[a-f0-9-]{36}$/i.test(value);
+}
+
+async function reserveVisitorResponse(visitorId) {
+  const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000);
+
+  // The counter increment is atomic in MongoDB, so simultaneous requests
+  // cannot reserve more than five response slots for one visitor ID.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const existing = await AssistantSession.findOne({ visitorId }).lean();
+
+    if (!existing) {
+      try {
+        const created = await AssistantSession.create({
+          visitorId,
+          responsesUsed: 1,
+          expiresAt,
+        });
+        return created;
+      } catch (error) {
+        if (error?.code === 11000) continue;
+        throw error;
+      }
+    }
+
+    const updated = await AssistantSession.findOneAndUpdate(
+      { visitorId, responsesUsed: { $lt: MAX_RESPONSES_PER_VISITOR } },
+      { $inc: { responsesUsed: 1 }, $set: { expiresAt } },
+      { new: true }
+    ).lean();
+
+    if (updated) return updated;
+    return null;
+  }
+
+  const updated = await AssistantSession.findOneAndUpdate(
+    { visitorId, responsesUsed: { $lt: MAX_RESPONSES_PER_VISITOR } },
+    { $inc: { responsesUsed: 1 }, $set: { expiresAt } },
+    { new: true }
+  ).lean();
+  return updated || null;
+}
+
+async function releaseVisitorResponse(visitorId) {
+  if (!visitorId) return;
+  await AssistantSession.updateOne(
+    { visitorId, responsesUsed: { $gt: 0 } },
+    { $inc: { responsesUsed: -1 } }
+  );
+}
 
 function normalizeMessages(value) {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_MESSAGES) {
@@ -51,12 +106,33 @@ function publicErrorMessage(error) {
 
 async function chat(req, res) {
   const messages = normalizeMessages(req.body?.messages);
+  const visitorId = req.body?.visitorId;
+  if (!isValidVisitorId(visitorId)) {
+    return res.status(400).json({ error: "A valid assistant visitor session is required." });
+  }
   if (!messages) {
     return res.status(400).json({
       error: `Please send a valid conversation containing up to ${MAX_MESSAGES} messages. Each message must be at most ${MAX_MESSAGE_LENGTH} characters.`,
     });
   }
 
+  let reservation;
+  try {
+    reservation = await reserveVisitorResponse(visitorId);
+  } catch (error) {
+    console.error("[Property Bouquet AI] Could not reserve visitor response:", error?.message || error);
+    return res.status(503).json({ error: "The assistant usage check is temporarily unavailable. Please try again." });
+  }
+
+  if (!reservation) {
+    return res.status(429).json({
+      code: "CHAT_LIMIT_REACHED",
+      limit: MAX_RESPONSES_PER_VISITOR,
+      error: "The five-response assistant limit has been reached for this visitor session.",
+    });
+  }
+
+  let reservationConsumed = false;
   const abortController = new AbortController();
   let clientDisconnected = false;
 
@@ -75,6 +151,7 @@ async function chat(req, res) {
     if (typeof timeout.unref === "function") timeout.unref();
 
     upstream = await createAssistantStream(messages, abortController.signal);
+    reservationConsumed = true; // This request reached the AI provider.
     if (clientDisconnected || res.destroyed) return;
 
     res.status(200);
@@ -83,6 +160,8 @@ async function chat(req, res) {
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      "X-Assistant-Responses-Used": String(reservation.responsesUsed),
+      "Access-Control-Expose-Headers": "X-Assistant-Responses-Used",
     });
     if (typeof res.flushHeaders === "function") res.flushHeaders();
 
@@ -111,6 +190,14 @@ async function chat(req, res) {
 
     if (!res.writableEnded && !res.destroyed) res.end();
   } catch (error) {
+    if (!reservationConsumed) {
+      try {
+        await releaseVisitorResponse(visitorId);
+      } catch (releaseError) {
+        console.error("[Property Bouquet AI] Could not release response reservation:", releaseError?.message || releaseError);
+      }
+    }
+
     if (clientDisconnected || error?.name === "AbortError") {
       if (!res.writableEnded && !res.destroyed) res.end();
       return;
