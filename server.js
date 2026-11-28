@@ -24,6 +24,7 @@ const redirectMiddleware = require("./middleware/redirectMiddleware");
 const landingPageRoutes = require("./routes/landingPageRoutes");
 const contactRoutes = require("./routes/contactRoutes");
 const newsLetterRoutes = require("./routes/newsLetterRoutes");
+const assistantRoutes = require("./routes/assistantRoutes");
 
 // 🔥 Import Models
 // 🔥 Import Models
@@ -88,6 +89,8 @@ app.use(
   "/api/newsletter",
   newsLetterRoutes
 );
+
+app.use("/api/assistant", assistantRoutes);
 
 console.log("AUTH ROUTES LOADED");
 // Test Route
