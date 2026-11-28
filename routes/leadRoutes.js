@@ -8,6 +8,7 @@ const {
   deleteLead,
   pushLeadToLeadrat,
   rejectLeadFromLeadrat,
+  undoLeadRejectionFromLeadrat,
 } = require("../controllers/leadController");
 
 const { protect, authorize } = require("../middleware/authMiddleware");
@@ -19,6 +20,7 @@ router.post("/", createLead);
 // SUPERADMIN ONLY: Explicitly approve/push or reject an enquiry for Leadrat.
 router.post("/:id/push-to-leadrat", protect, authorize("SuperAdmin"), pushLeadToLeadrat);
 router.post("/:id/reject-from-leadrat", protect, authorize("SuperAdmin"), rejectLeadFromLeadrat);
+router.post("/:id/undo-rejection", protect, authorize("SuperAdmin"), undoLeadRejectionFromLeadrat);
 
 // SUPERADMIN ONLY: Existing lead-management endpoints.
 router.get("/", protect, authorize("SuperAdmin"), getLeads);

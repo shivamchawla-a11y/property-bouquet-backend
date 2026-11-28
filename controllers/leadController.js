@@ -1996,3 +1996,72 @@ exports.rejectLeadFromLeadrat = async (req, res) => {
   }
 };
 
+// =========================================================
+// SUPERADMIN: UNDO A LEADRAT REJECTION
+// =========================================================
+// Restores a rejected lead to Pending Review.
+// This endpoint NEVER sends the lead to Leadrat.
+// The admin must separately click "Push to Leadrat".
+// =========================================================
+
+exports.undoLeadRejectionFromLeadrat = async (req, res) => {
+  try {
+    const lead = await Lead.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        leadratSyncStatus: "Rejected",
+      },
+      {
+        $set: {
+          leadratSyncStatus: "Pending Review",
+          leadratLastError: "",
+        },
+      },
+      { new: true }
+    );
+
+    if (lead) {
+      return res.json({
+        success: true,
+        message:
+          "Rejection undone. Lead returned to Pending Review. It has not been sent to Leadrat.",
+        data: lead,
+      });
+    }
+
+    const existing = await Lead.findById(req.params.id).select(
+      "leadratSyncStatus"
+    );
+
+    if (!existing) {
+      return res.status(404).json({
+        success: false,
+        message: "Lead not found.",
+      });
+    }
+
+    return res.status(409).json({
+      success: false,
+      message:
+        existing.leadratSyncStatus === "Pending Review"
+          ? "This lead is already in Pending Review."
+          : `Rejection can only be undone for a Rejected lead. Current status: ${
+              existing.leadratSyncStatus || "unknown"
+            }.`,
+      data: {
+        leadratSyncStatus: existing.leadratSyncStatus || "Pending Review",
+      },
+    });
+  } catch (error) {
+    console.error(
+      "UNDO LEADRAT REJECTION ERROR:",
+      error?.message || error
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Could not undo this lead rejection.",
+    });
+  }
+};
+
