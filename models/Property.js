@@ -1023,26 +1023,4 @@ propertySchema.index(
 );
 
 
-// ============================================================
-// PROPERTY LISTING FILTER INDEXES
-// Support the public visibility query, agent/admin status filters,
-// and property-tag filtering used by GET /api/properties.
-// ============================================================
-
-propertySchema.index(
-  { isActive: 1, isDeleted: 1, status: 1 },
-  { name: "property_public_visibility_filter" }
-);
-
-propertySchema.index(
-  { isDeleted: 1, status: 1, createdAt: -1 },
-  { name: "property_admin_status_created" }
-);
-
-propertySchema.index(
-  { isDeleted: 1, propertyTag: 1, status: 1 },
-  { name: "property_tag_status_filter" }
-);
-
-
 module.exports = mongoose.model("Property", propertySchema);

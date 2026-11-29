@@ -1729,8 +1729,6 @@ exports.getProperties = async (
   req,
   res
 ) => {
-  const startedAt = process.hrtime.bigint();
-
   try {
     const {
       all,
@@ -1739,190 +1737,152 @@ exports.getProperties = async (
       status,
     } = req.query;
 
-    const role = req.user?.role || null;
-    const isSuperAdmin = role === "SuperAdmin";
-    const isAgent = role === "Agent";
-    const isAdminRequest = isSuperAdmin || isAgent;
+    const role =
+      req.user?.role || null;
+
+    const isSuperAdmin =
+      role === "SuperAdmin";
+
+    const isAgent =
+      role === "Agent";
 
     let filter = {};
 
-    // ----------------------------------------------------------
-    // Preserve the existing access rules.
-    // ----------------------------------------------------------
-    if (isSuperAdmin && all === "true") {
-      // SuperAdmin: published + drafts + trash.
+    // ========================================================
+    // SUPERADMIN
+    // ========================================================
+
+    if (
+      isSuperAdmin &&
+      all === "true"
+    ) {
+      // SuperAdmin can see EVERYTHING
+      // including Trash.
       filter = {};
-    } else if (isAgent && all === "true") {
-      // Agent: published + drafts, never trash.
-      filter = { isDeleted: false };
-    } else if (isAdminRequest && status) {
+    }
+
+    // ========================================================
+    // AGENT
+    // ========================================================
+
+    else if (
+      isAgent &&
+      all === "true"
+    ) {
+      // Agent can see Live + Draft
+      // but NEVER Trash.
+      filter = {
+        isDeleted: false,
+      };
+    }
+
+    // ========================================================
+    // ADMIN STATUS FILTER
+    // ========================================================
+
+    else if (
+      (isAgent || isSuperAdmin) &&
+      status
+    ) {
       filter = {
         status,
         isDeleted: false,
       };
-    } else if (isAdminRequest && inactive === "true") {
+    }
+
+    // ========================================================
+    // ADMIN INACTIVE FILTER
+    // ========================================================
+
+    else if (
+      (isAgent || isSuperAdmin) &&
+      inactive === "true"
+    ) {
       filter = {
         isActive: false,
         isDeleted: false,
       };
-    } else {
-      // Public: active, non-deleted published properties,
-      // including legacy records with a missing/empty status.
+    }
+
+    // ========================================================
+    // PUBLIC
+    // ========================================================
+
+    else {
       filter = {
         isActive: true,
         isDeleted: false,
+
         $or: [
-          { status: "published" },
-          { status: { $exists: false } },
-          { status: null },
-          { status: "" },
+          {
+            status: "published",
+          },
+          {
+            status: {
+              $exists: false,
+            },
+          },
+          {
+            status: null,
+          },
+          {
+            status: "",
+          },
         ],
       };
     }
 
-    if (propertyTag && propertyTag !== "All") {
-      filter.propertyTag = { $in: [propertyTag] };
+    // ========================================================
+    // PROPERTY TAG FILTER
+    // ========================================================
+
+    if (
+      propertyTag &&
+      propertyTag !== "All"
+    ) {
+      filter.propertyTag = {
+        $in: [propertyTag],
+      };
     }
 
-    // ----------------------------------------------------------
-    // Return only fields needed by list/inventory screens.
-    // Full project detail is still served by getPropertyBySlug
-    // and getPropertyById; those handlers remain unchanged.
-    // ----------------------------------------------------------
-    const adminProjection = {
-      _id: 1,
-      slug: 1,
-      status: 1,
-      isActive: 1,
-      isDeleted: 1,
-      deletedFromStatus: 1,
-      propertyTag: 1,
-      createdAt: 1,
-      updatedAt: 1,
-      "coreDetails.title": 1,
-      "coreDetails.startingPrice": 1,
-      "coreDetails.maxPrice": 1,
-      "coreDetails.priceOnRequest": 1,
-      "coreDetails.developerRef": 1,
-      "coreDetails.developerName": 1,
-      "categoryData.categoryName": 1,
-      "unitConfigurations.price": 1,
-      "locationData.locationName": 1,
-      "locationData.customLocation": 1,
-      "locationData.address": 1,
-      "seoEngine.hasCustomSEO": 1,
-      "seoEngine.metaTitle": 1,
-      "seoEngine.metaDescription": 1,
-      "seoEngine.keywords": 1,
-      createdBy: 1,
-    };
+    // ========================================================
+    // FETCH
+    // ========================================================
 
-    const publicProjection = {
-      _id: 1,
-      slug: 1,
-      marketType: 1,
-      status: 1,
-      isActive: 1,
-      isDeleted: 1,
-      propertyTag: 1,
-      createdAt: 1,
-      updatedAt: 1,
-      "coreDetails.title": 1,
-      "coreDetails.startingPrice": 1,
-      "coreDetails.maxPrice": 1,
-      "coreDetails.priceOnRequest": 1,
-      "coreDetails.developerRef": 1,
-      "coreDetails.developerName": 1,
-      "coreDetails.developerLogo": 1,
-      "coreDetails.developerImage": 1,
-      "categoryData.categoryRef": 1,
-      "categoryData.categoryName": 1,
-      "heroSection.propertyStatus": 1,
-      "heroSection.heroDescription": 1,
-      "heroSection.taglineItems": 1,
-      "keyMetrics.landArea": 1,
-      "keyMetrics.possession": 1,
-      "keyMetrics.status": 1,
-      "keyMetrics.totalUnits": 1,
-      "keyMetrics.totalTowers": 1,
-      "keyMetrics.floors": 1,
-      "keyMetrics.customMetrics": 1,
-      "overview.description": 1,
-      "overview.aboutImageUrl": 1,
-      "unitConfigurations.unitType": 1,
-      "unitConfigurations.area": 1,
-      "unitConfigurations.price": 1,
-      "unitConfigurations.bedrooms": 1,
-      "unitConfigurations.bathrooms": 1,
-      "unitConfigurations.balconies": 1,
-      "media.heroImageUrl": 1,
-      "locationData.locationRef": 1,
-      "locationData.locationName": 1,
-      "locationData.customLocation": 1,
-      "locationData.address": 1,
-    };
-
-    let query = Property.find(filter)
-      .select(isAdminRequest ? adminProjection : publicProjection);
-
-    if (isAdminRequest) {
-      // Inventory only uses creator identity and developer identity.
-      // Do not fetch complete User or Location documents here.
-      query = query
-        .populate({
-          path: "createdBy",
-          select: "name fullName username role",
-        })
-        .populate({
-          path: "coreDetails.developerRef",
-          select: "name logo image",
-        });
-    } else {
-      // Public property cards can show developer and location labels.
-      // Limit related documents to the fields required for display.
-      query = query
-        .populate({
-          path: "coreDetails.developerRef",
-          select: "name logo image",
-        })
+    const properties =
+      await Property.find(filter)
+        .populate("createdBy")
+        .populate(
+          "coreDetails.developerRef",
+          "name logo image"
+        )
         .populate({
           path: "locationData.locationRef",
-          select: "name parent",
+
           populate: {
             path: "parent",
-            select: "name parent",
+
             populate: {
               path: "parent",
-              select: "name",
             },
           },
         });
-    }
 
-    // lean() avoids Mongoose document hydration for this read-only list.
-    const properties = await query.lean();
+    // ========================================================
+    // RESPONSE
+    // ========================================================
 
-    const durationMs = Number(
-      process.hrtime.bigint() - startedAt
-    ) / 1e6;
-
-    res.set("Server-Timing", `property-list;dur=${durationMs.toFixed(1)}`);
-    res.set("X-Property-Count", String(properties.length));
-    res.set(
-      "Cache-Control",
-      isAdminRequest
-        ? "private, no-store"
-        : "public, max-age=15, s-maxage=15, stale-while-revalidate=30"
-    );
-
-    return res.status(200).json({
+    res.status(200).json({
       success: true,
       data: properties,
     });
   } catch (error) {
-    console.error("GET PROPERTIES ERROR:", error);
+    console.error(
+      "GET PROPERTIES ERROR:",
+      error
+    );
 
-    return res.status(500).json({
+    res.status(500).json({
       success: false,
       message: error.message,
     });
