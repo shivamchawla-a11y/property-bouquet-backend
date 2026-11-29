@@ -26,7 +26,7 @@ function rateLimit(req, res, next) {
       error: "You've sent several messages in a short time. Please try again in a few minutes.",
     });
   }
-
+ 
   entry.count += 1;
 
   if (requestCounts.size > 2000) {
