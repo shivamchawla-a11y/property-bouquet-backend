@@ -172,111 +172,115 @@ exports.optionalProtect = (req, res, next) => {
 
 
 exports.aiAutomationAuth = async (req, res, next) => {
-  console.log("🤖 AI AUTOMATION AUTH MIDDLEWARE HIT");
+  console.log("AI AUTOMATION AUTH: request received");
 
   try {
-    // ==========================================================
-    // 1. VERIFY N8N AUTOMATION KEY
-    // ==========================================================
+    // 1. Verify the private n8n automation key.
+    const providedKey = req.headers["x-ai-automation-key"];
+    const configuredKey = process.env.AI_AUTOMATION_KEY;
 
-    const providedKey =
-      req.headers["x-ai-automation-key"];
+    if (!configuredKey) {
+      console.error("AI AUTOMATION AUTH: AI_AUTOMATION_KEY is not configured");
+      return res.status(500).json({
+        success: false,
+        message: "AI automation authentication is not configured on the server.",
+      });
+    }
 
-    const configuredKey =
-      process.env.AI_AUTOMATION_KEY;
-
-    if (!providedKey || !configuredKey) {
+    if (!providedKey) {
       return res.status(401).json({
         success: false,
-        message: "AI automation authentication required",
+        message: "AI automation authentication required.",
       });
     }
 
     const providedBuffer = Buffer.from(String(providedKey));
     const configuredBuffer = Buffer.from(String(configuredKey));
 
-    if (
-      providedBuffer.length !== configuredBuffer.length ||
-      !crypto.timingSafeEqual(
-        providedBuffer,
-        configuredBuffer
-      )
-    ) {
+    const keyIsValid =
+      providedBuffer.length === configuredBuffer.length &&
+      crypto.timingSafeEqual(providedBuffer, configuredBuffer);
+
+    if (!keyIsValid) {
       return res.status(401).json({
         success: false,
-        message: "Invalid AI automation key",
+        message: "Invalid AI automation key.",
       });
     }
 
-    // ==========================================================
-    // 2. GET THE INITIATING USER'S JWT
-    // ==========================================================
-
-    const authorization =
-      req.headers.authorization || "";
-
-    const tokenMatch = authorization.match(
-      /^Bearer\s+(.+)$/i
-    );
+    // 2. Read the initiating user's Bearer token.
+    const authorization = String(req.headers.authorization || "");
+    const tokenMatch = authorization.match(/^Bearer\s+([^\s]+)$/i);
 
     if (!tokenMatch) {
       return res.status(401).json({
         success: false,
-        message: "Agent authentication token missing",
+        message: "Agent authentication token missing.",
       });
     }
 
-    // ==========================================================
-    // 3. VERIFY JWT
-    // ==========================================================
+    if (!process.env.JWT_SECRET) {
+      console.error("AI AUTOMATION AUTH: JWT_SECRET is not configured");
+      return res.status(500).json({
+        success: false,
+        message: "User authentication is not configured on the server.",
+      });
+    }
 
+    // 3. Verify the JWT.
     let decoded;
-
     try {
-      decoded = jwt.verify(
-        tokenMatch[1],
-        process.env.JWT_SECRET
-      );
+      decoded = jwt.verify(tokenMatch[1], process.env.JWT_SECRET);
     } catch (error) {
       return res.status(401).json({
         success: false,
-        message: "Invalid or expired agent token",
+        message: "Your login session is invalid or expired. Please log in again.",
       });
     }
 
-    const userId =
-      decoded.id || decoded._id || decoded.userId;
+    // Login currently signs { id, role }. The other fields support older tokens.
+    const userId = decoded.id || decoded._id || decoded.userId || decoded.sub;
 
-    if (
-      !userId ||
-      !mongoose.Types.ObjectId.isValid(String(userId))
-    ) {
+    if (!userId || !mongoose.Types.ObjectId.isValid(String(userId))) {
       return res.status(401).json({
         success: false,
-        message: "Invalid agent identity",
+        message: "The login token does not contain a valid user ID. Please log in again.",
       });
     }
 
-    // ==========================================================
-    // 4. FETCH ACTUAL ACTIVE USER FROM DATABASE
-    // ==========================================================
-
-    const user = await User.findOne({
-      _id: userId,
-      isActive: true,
-    }).select("_id name email role");
+    // 4. Load the user by ID, then check status separately.
+    // Do not include isActive:true in the MongoDB query: older User documents
+    // may predate this field even though the User schema defaults it to true.
+    const user = await User.findById(userId)
+      .select("_id name email role isActive");
 
     if (!user) {
+      console.error("AI AUTOMATION AUTH: no database user for JWT ID", {
+        userId: String(userId),
+        database: mongoose.connection.name,
+      });
+
       return res.status(401).json({
         success: false,
-        message: "User not found or inactive",
+        message: "The account linked to this login session no longer exists. Please log out and log in again.",
       });
     }
 
-    // ==========================================================
-    // 5. SET THE REAL LOGGED-IN USER
-    // ==========================================================
+    // The User schema defaults isActive to true. Treat a missing legacy value
+    // as that default; an explicit false still revokes access immediately.
+    if (user.isActive === false) {
+      console.warn("AI AUTOMATION AUTH: inactive user attempted access", {
+        userId: String(user._id),
+        email: user.email,
+      });
 
+      return res.status(403).json({
+        success: false,
+        message: "Your account is inactive. Contact an administrator.",
+      });
+    }
+
+    // 5. Supply the actual database user to authorize() and the controller.
     req.user = {
       id: user._id.toString(),
       _id: user._id,
@@ -285,23 +289,22 @@ exports.aiAutomationAuth = async (req, res, next) => {
       role: user.role,
     };
 
-    console.log("✅ AI PROPERTY CREATOR AUTHENTICATED:", {
-      id: req.user.id,
+    console.log("AI AUTOMATION AUTH: authenticated", {
+      userId: req.user.id,
       role: req.user.role,
+      database: mongoose.connection.name,
     });
 
-    next();
-
+    return next();
   } catch (error) {
-    console.error("❌ AI AUTOMATION AUTH ERROR:", error);
+    console.error("AI AUTOMATION AUTH ERROR:", error);
 
     return res.status(500).json({
       success: false,
-      message: "AI automation authentication failed",
+      message: "AI automation authentication failed.",
     });
   }
 };
-
 
 
 // ============================================================

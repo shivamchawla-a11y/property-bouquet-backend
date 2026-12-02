@@ -11,14 +11,15 @@ exports.login = async (req, res) => {
     const { email, password } = req.body;
 
     // 🔥 IMPORTANT: include password explicitly
-    const user = await User.findOne({ email }).select("+password");
+    const normalizedEmail = String(email || "").trim().toLowerCase();
+    const user = await User.findOne({ email: normalizedEmail }).select("+password");
 
     if (!user) {
       return res.status(400).json({ message: "User not found" });
     }
 
     // 🚨 BLOCK IF REVOKED
-    if (!user.isActive) {
+    if (user.isActive === false) {
       return res.status(403).json({
         message: "Access revoked. Contact admin.",
       });
@@ -32,7 +33,7 @@ exports.login = async (req, res) => {
     }
 
     const token = jwt.sign(
-      { id: user._id, role: user.role },
+      { id: user._id.toString(), role: user.role },
       process.env.JWT_SECRET,
       { expiresIn: "7d" }
     );
