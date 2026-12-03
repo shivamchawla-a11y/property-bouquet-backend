@@ -3,7 +3,7 @@ const { chat } = require("../controllers/assistantController");
 
 const router = express.Router();
 
-// A lightweight secondary throttle. The actual five-response / 24-hour quota
+// A lightweight secondary throttle. The actual ten-response / 24-hour quota
 // is persisted and enforced per visitor in MongoDB by assistantController.
 const WINDOW_MS = 10 * 60 * 1000;
 const MAX_REQUESTS_PER_WINDOW = 30;

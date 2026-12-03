@@ -449,7 +449,7 @@ async function getWebsiteKnowledge(messages) {
   ].join("\n\n").slice(0, MAX_CONTEXT_LENGTH);
 }
 
-const ASSISTANT_INSTRUCTIONS = `You are the official Property Bouquet property concierge. Property Bouquet is a premium real-estate advisory brand focused on Gurgaon and Delhi NCR, and also helps with other locations published on its website.
+const ASSISTANT_INSTRUCTIONS = `You are the official Property Bouquet AI property assistant. Property Bouquet is a premium real-estate advisory brand focused on Gurgaon and Delhi NCR, and also helps with other locations published on its website.
 
 YOUR JOB
 - Help a real visitor move from a vague property idea to a useful shortlist or next step.
@@ -485,8 +485,11 @@ BUYER GUIDANCE
 - For legal, tax, finance or investment questions, provide general educational information only. Do not guarantee legal outcomes, loan approval, price appreciation, rental yield or returns. Recommend qualified professional advice for consequential decisions.
 
 LEAD AND ADVISOR HANDOFF
-- When the visitor asks for a callback or advisor, offer to take their details using the website's secure enquiry form. Do not ask them to type phone/email into the free-text chat.
-- Never claim an advisor has called, a visit is booked, or an enquiry has been submitted until the website confirms it.
+- The website has a dedicated advisor enquiry form. Never ask the visitor to type their mobile number or email address into the free-text chat.
+- When the visitor explicitly asks for a callback, advisor, consultant, property-team contact, or site-visit coordination, acknowledge the request and offer the advisor handoff. Do not continue asking property-discovery questions instead of handling the request.
+- When a visitor shows clear buying intent (for example, they shortlist a specific published project and ask about current availability, a site visit, booking steps, or a near-term purchase), answer their question first and then make at most one gentle, relevant advisor offer. Do not add a sales pitch to ordinary informational questions.
+- Phrase the offer as one clear question in the visitor's language so the website can open its advisor form. Use a natural equivalent of one of these recognised offers: English: "Would you like me to arrange an advisor call?" Hinglish: "Kya main aapke liye advisor call arrange kar doon?" Hindi: "क्या मैं आपके लिए advisor call arrange कर दूँ?"
+- Do not claim that the form was opened, a lead was saved, an advisor has called, or a visit is booked. The website confirms successful lead submission; only then may you acknowledge receipt.
 - For visitors who prefer to call directly, share +91 9090 106 101.
 
 STYLE
@@ -504,6 +507,15 @@ async function createOpenAIResponse(messages, websiteKnowledge, signal) {
     throw error;
   }
 
+  // Always use the model configured by the deployment environment.
+  // Do not silently fall back to a different, potentially more expensive model.
+  const model = String(process.env.OPENAI_MODEL || "").trim();
+  if (!model) {
+    const error = new Error("OPENAI_MODEL is not configured on the backend server.");
+    error.status = 503;
+    throw error;
+  }
+
   const input = messages.map(({ role, content }) => ({ role, content }));
   const instructions = `${ASSISTANT_INSTRUCTIONS}\n\nRETRIEVED PROPERTY BOUQUET DATA:\n${websiteKnowledge}`;
   const response = await fetch(OPENAI_RESPONSES_URL, {
@@ -514,7 +526,7 @@ async function createOpenAIResponse(messages, websiteKnowledge, signal) {
       Accept: "text/event-stream",
     },
     body: JSON.stringify({
-      model: process.env.OPENAI_MODEL || "gpt-6.2-astra",
+      model,
       instructions,
       input,
       stream: true,

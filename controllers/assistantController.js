@@ -2,9 +2,10 @@ const { createAssistantStream } = require("../services/assistantService");
 const AssistantSession = require("../models/AssistantSession");
 
 const MAX_MESSAGES = 12;
-const MAX_MESSAGE_LENGTH = 2500;
+const MAX_USER_MESSAGE_LENGTH = 2500;
+const MAX_ASSISTANT_MESSAGE_LENGTH = 10000;
 const MAX_TOTAL_INPUT_LENGTH = 30000;
-const MAX_RESPONSES_PER_VISITOR = 5;
+const MAX_RESPONSES_PER_VISITOR = 10;
 const SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
 const SESSION_DOCUMENT_TTL_MS = 35 * 24 * 60 * 60 * 1000;
 
@@ -86,7 +87,10 @@ function normalizeMessages(value) {
     if (!message || !["user", "assistant"].includes(message.role)) return null;
     if (typeof message.content !== "string") return null;
     const content = message.content.trim();
-    if (!content || content.length > MAX_MESSAGE_LENGTH) return null;
+    const messageLimit = message.role === "user"
+      ? MAX_USER_MESSAGE_LENGTH
+      : MAX_ASSISTANT_MESSAGE_LENGTH;
+    if (!content || content.length > messageLimit) return null;
     messages.push({ role: message.role, content });
   }
 
@@ -118,6 +122,9 @@ function publicErrorMessage(error) {
   if (error?.message === "OPENAI_API_KEY is not configured on the backend server.") {
     return "The AI assistant is not configured yet. Please contact the website administrator.";
   }
+  if (error?.message === "OPENAI_MODEL is not configured on the backend server.") {
+    return "The AI model is not configured. Please check OPENAI_MODEL in the backend environment.";
+  }
   return "The AI assistant could not complete this request. Please try again in a moment.";
 }
 
@@ -141,7 +148,7 @@ async function chat(req, res) {
   }
   if (!messages) {
     return res.status(400).json({
-      error: `Please send a valid conversation containing up to ${MAX_MESSAGES} messages. Each message must be at most ${MAX_MESSAGE_LENGTH} characters.`,
+      error: `Please send a valid conversation containing up to ${MAX_MESSAGES} messages. User messages must be at most ${MAX_USER_MESSAGE_LENGTH} characters and saved assistant replies at most ${MAX_ASSISTANT_MESSAGE_LENGTH} characters.`,
     });
   }
 
@@ -162,7 +169,7 @@ async function chat(req, res) {
       limit: MAX_RESPONSES_PER_VISITOR,
       responsesUsed: MAX_RESPONSES_PER_VISITOR,
       resetAt: resetAt.toISOString(),
-      error: "The five-response assistant limit has been reached for this 24-hour visitor window.",
+      error: "The ten-response assistant limit has been reached for this 24-hour visitor window.",
     });
   }
 
