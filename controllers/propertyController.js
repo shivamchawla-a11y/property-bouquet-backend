@@ -3987,37 +3987,44 @@ exports.getFeaturedProperties = async (req, res) => {
       },
     })
       .select({
-        _id: 1,
-        slug: 1,
+  _id: 1,
+  slug: 1,
 
-        "coreDetails.title": 1,
-        "coreDetails.startingPrice": 1,
-        "coreDetails.priceOnRequest": 1,
+  "coreDetails.title": 1,
+  "coreDetails.developerName": 1,
+  "coreDetails.developerLogo": 1,
+  "coreDetails.developerRef": 1,
+  "coreDetails.startingPrice": 1,
+  "coreDetails.priceOnRequest": 1,
 
-        "unitConfigurations.unitType": 1,
-        "unitConfigurations.bedrooms": 1,
-        "unitConfigurations.bathrooms": 1,
-        "unitConfigurations.area": 1,
-        "unitConfigurations.price": 1,
+  "unitConfigurations.unitType": 1,
+  "unitConfigurations.bedrooms": 1,
+  "unitConfigurations.bathrooms": 1,
+  "unitConfigurations.area": 1,
+  "unitConfigurations.price": 1,
 
-        "media.heroImageUrl": 1,
+  "media.heroImageUrl": 1,
 
-        "locationData.locationName": 1,
-        "locationData.customLocation": 1,
-        "locationData.locationRef": 1,
-      })
-      .populate({
-        path: "locationData.locationRef",
-        select: "name parent",
-        populate: {
-          path: "parent",
-          select: "name parent",
-          populate: {
-            path: "parent",
-            select: "name",
-          },
-        },
-      })
+  "locationData.locationName": 1,
+  "locationData.customLocation": 1,
+  "locationData.locationRef": 1,
+})
+.populate(
+  "coreDetails.developerRef",
+  "name logo image"
+)
+.populate({
+  path: "locationData.locationRef",
+  select: "name parent",
+  populate: {
+    path: "parent",
+    select: "name parent",
+    populate: {
+      path: "parent",
+      select: "name",
+    },
+  },
+})
       .sort({
         updatedAt: -1,
         _id: -1,
