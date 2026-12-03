@@ -3,8 +3,10 @@ const { chat } = require("../controllers/assistantController");
 
 const router = express.Router();
 
+// A lightweight secondary throttle. The actual five-response / 24-hour quota
+// is persisted and enforced per visitor in MongoDB by assistantController.
 const WINDOW_MS = 10 * 60 * 1000;
-const MAX_REQUESTS_PER_WINDOW = 20;
+const MAX_REQUESTS_PER_WINDOW = 30;
 const requestCounts = new Map();
 
 function getClientIp(req) {
@@ -23,10 +25,11 @@ function rateLimit(req, res, next) {
 
   if (entry.count >= MAX_REQUESTS_PER_WINDOW) {
     return res.status(429).json({
-      error: "You've sent several messages in a short time. Please try again in a few minutes.",
+      code: "RATE_LIMITED",
+      error: "You've sent several messages in a short time. Please wait a few minutes and try again.",
     });
   }
- 
+
   entry.count += 1;
 
   if (requestCounts.size > 2000) {

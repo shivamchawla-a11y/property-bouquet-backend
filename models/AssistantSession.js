@@ -15,6 +15,13 @@ const assistantSessionSchema = new mongoose.Schema(
       min: 0,
       max: 5,
     },
+    // The quota window starts on the visitor's first AI request and resets after 24 hours.
+    windowStartedAt: {
+      type: Date,
+      required: true,
+      default: Date.now,
+    },
+    // TTL cleanup is only for old session documents. The quota reset is enforced separately.
     expiresAt: {
       type: Date,
       required: true,

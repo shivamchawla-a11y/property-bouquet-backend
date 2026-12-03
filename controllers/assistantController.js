@@ -2,69 +2,86 @@ const { createAssistantStream } = require("../services/assistantService");
 const AssistantSession = require("../models/AssistantSession");
 
 const MAX_MESSAGES = 12;
-const MAX_MESSAGE_LENGTH = 1600;
-const MAX_TOTAL_INPUT_LENGTH = 10000;
+const MAX_MESSAGE_LENGTH = 2500;
+const MAX_TOTAL_INPUT_LENGTH = 30000;
 const MAX_RESPONSES_PER_VISITOR = 5;
-const SESSION_TTL_DAYS = 30;
+const SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
+const SESSION_DOCUMENT_TTL_MS = 35 * 24 * 60 * 60 * 1000;
 
 function isValidVisitorId(value) {
   return typeof value === "string" && /^[a-f0-9-]{36}$/i.test(value);
 }
 
+/**
+ * Reserve one response slot atomically.
+ * The quota window begins on the first request and resets 24 hours later.
+ * MongoDB remains the source of truth; the browser's local-storage count is UI only.
+ */
 async function reserveVisitorResponse(visitorId) {
-  const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000);
+  const now = new Date();
+  const resetThreshold = new Date(now.getTime() - SESSION_WINDOW_MS);
+  const documentExpiry = new Date(now.getTime() + SESSION_DOCUMENT_TTL_MS);
 
-  // The counter increment is atomic in MongoDB, so simultaneous requests
-  // cannot reserve more than five response slots for one visitor ID.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const existing = await AssistantSession.findOne({ visitorId }).lean();
-
-    if (!existing) {
-      try {
-        const created = await AssistantSession.create({
+  try {
+    await AssistantSession.updateOne(
+      { visitorId },
+      {
+        $setOnInsert: {
           visitorId,
-          responsesUsed: 1,
-          expiresAt,
-        });
-        return created;
-      } catch (error) {
-        if (error?.code === 11000) continue;
-        throw error;
-      }
-    }
-
-    const updated = await AssistantSession.findOneAndUpdate(
-      { visitorId, responsesUsed: { $lt: MAX_RESPONSES_PER_VISITOR } },
-      { $inc: { responsesUsed: 1 }, $set: { expiresAt } },
-      { new: true }
-    ).lean();
-
-    if (updated) return updated;
-    return null;
+          responsesUsed: 0,
+          windowStartedAt: now,
+          expiresAt: documentExpiry,
+        },
+      },
+      { upsert: true }
+    );
+  } catch (error) {
+    // Another simultaneous request may have inserted the same unique visitorId.
+    if (error?.code !== 11000) throw error;
   }
 
-  const updated = await AssistantSession.findOneAndUpdate(
+  // Exactly one concurrent request can roll an expired quota window forward.
+  await AssistantSession.updateOne(
+    {
+      visitorId,
+      $or: [
+        { windowStartedAt: { $exists: false } },
+        { windowStartedAt: { $lte: resetThreshold } },
+      ],
+    },
+    {
+      $set: {
+        responsesUsed: 0,
+        windowStartedAt: now,
+        expiresAt: documentExpiry,
+      },
+    }
+  );
+
+  const reservation = await AssistantSession.findOneAndUpdate(
     { visitorId, responsesUsed: { $lt: MAX_RESPONSES_PER_VISITOR } },
-    { $inc: { responsesUsed: 1 }, $set: { expiresAt } },
+    {
+      $inc: { responsesUsed: 1 },
+      $set: { expiresAt: documentExpiry },
+    },
     { new: true }
   ).lean();
-  return updated || null;
+
+  return reservation || null;
 }
 
-async function releaseVisitorResponse(visitorId) {
+async function releaseVisitorResponse(visitorId, windowStartedAt) {
   if (!visitorId) return;
   await AssistantSession.updateOne(
-    { visitorId, responsesUsed: { $gt: 0 } },
+    { visitorId, windowStartedAt, responsesUsed: { $gt: 0 } },
     { $inc: { responsesUsed: -1 } }
   );
 }
 
 function normalizeMessages(value) {
-  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_MESSAGES) {
-    return null;
-  }
-
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_MESSAGES) return null;
   const messages = [];
+
   for (const message of value) {
     if (!message || !["user", "assistant"].includes(message.role)) return null;
     if (typeof message.content !== "string") return null;
@@ -79,12 +96,12 @@ function normalizeMessages(value) {
   return messages;
 }
 
-function sendJsonError(res, message, status) {
+function sendJsonError(res, message, status, extra = {}) {
   if (res.headersSent) {
     res.write(`event: error\ndata: ${JSON.stringify({ type: "error", message })}\n\n`);
     return res.end();
   }
-  return res.status(status).json({ error: message });
+  return res.status(status).json({ error: message, ...extra });
 }
 
 function publicErrorMessage(error) {
@@ -96,7 +113,7 @@ function publicErrorMessage(error) {
     return "The AI service is temporarily rate-limited or out of API quota. Please try again shortly.";
   }
   if (providerStatus === 400) {
-    return "The AI request was rejected. Please check the configured OPENAI_MODEL and project access.";
+    return "The AI request was rejected. Check OPENAI_MODEL and confirm that the API project has access to it.";
   }
   if (error?.message === "OPENAI_API_KEY is not configured on the backend server.") {
     return "The AI assistant is not configured yet. Please contact the website administrator.";
@@ -104,9 +121,21 @@ function publicErrorMessage(error) {
   return "The AI assistant could not complete this request. Please try again in a moment.";
 }
 
+function setQuotaHeaders(res, session) {
+  const windowStartedAt = session?.windowStartedAt ? new Date(session.windowStartedAt) : new Date();
+  const resetAt = new Date(windowStartedAt.getTime() + SESSION_WINDOW_MS);
+  res.set({
+    "X-Assistant-Responses-Used": String(session?.responsesUsed || 0),
+    "X-Assistant-Window-Started-At": windowStartedAt.toISOString(),
+    "X-Assistant-Responses-Reset-At": resetAt.toISOString(),
+    "Access-Control-Expose-Headers": "X-Assistant-Responses-Used, X-Assistant-Window-Started-At, X-Assistant-Responses-Reset-At",
+  });
+}
+
 async function chat(req, res) {
   const messages = normalizeMessages(req.body?.messages);
   const visitorId = req.body?.visitorId;
+
   if (!isValidVisitorId(visitorId)) {
     return res.status(400).json({ error: "A valid assistant visitor session is required." });
   }
@@ -125,17 +154,21 @@ async function chat(req, res) {
   }
 
   if (!reservation) {
+    const current = await AssistantSession.findOne({ visitorId }).lean().catch(() => null);
+    const windowStartedAt = current?.windowStartedAt ? new Date(current.windowStartedAt) : new Date();
+    const resetAt = new Date(windowStartedAt.getTime() + SESSION_WINDOW_MS);
     return res.status(429).json({
       code: "CHAT_LIMIT_REACHED",
       limit: MAX_RESPONSES_PER_VISITOR,
-      error: "The five-response assistant limit has been reached for this visitor session.",
+      responsesUsed: MAX_RESPONSES_PER_VISITOR,
+      resetAt: resetAt.toISOString(),
+      error: "The five-response assistant limit has been reached for this 24-hour visitor window.",
     });
   }
 
   let reservationConsumed = false;
   const abortController = new AbortController();
   let clientDisconnected = false;
-
   const handleClose = () => {
     if (!res.writableEnded) {
       clientDisconnected = true;
@@ -144,14 +177,13 @@ async function chat(req, res) {
   };
   res.on("close", handleClose);
 
-  let upstream;
   let timeout;
   try {
     timeout = setTimeout(() => abortController.abort(), 60000);
     if (typeof timeout.unref === "function") timeout.unref();
 
-    upstream = await createAssistantStream(messages, abortController.signal);
-    reservationConsumed = true; // This request reached the AI provider.
+    const upstream = await createAssistantStream(messages, abortController.signal);
+    reservationConsumed = true;
     if (clientDisconnected || res.destroyed) return;
 
     res.status(200);
@@ -160,9 +192,8 @@ async function chat(req, res) {
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
-      "X-Assistant-Responses-Used": String(reservation.responsesUsed),
-      "Access-Control-Expose-Headers": "X-Assistant-Responses-Used",
     });
+    setQuotaHeaders(res, reservation);
     if (typeof res.flushHeaders === "function") res.flushHeaders();
 
     const reader = upstream.body.getReader();
@@ -181,18 +212,14 @@ async function chat(req, res) {
       const finalChunk = decoder.decode();
       if (finalChunk && !res.destroyed) res.write(finalChunk);
     } finally {
-      try {
-        reader.releaseLock();
-      } catch (_) {
-        // Stream may have been closed by the provider.
-      }
+      try { reader.releaseLock(); } catch (_) { /* stream may already be closed */ }
     }
 
     if (!res.writableEnded && !res.destroyed) res.end();
   } catch (error) {
     if (!reservationConsumed) {
       try {
-        await releaseVisitorResponse(visitorId);
+        await releaseVisitorResponse(visitorId, reservation.windowStartedAt);
       } catch (releaseError) {
         console.error("[Property Bouquet AI] Could not release response reservation:", releaseError?.message || releaseError);
       }
