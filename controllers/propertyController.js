@@ -4070,22 +4070,35 @@ exports.getRecommendedProperties = async (req, res) => {
         _id: 1,
         slug: 1,
 
+        // Property details
         "coreDetails.title": 1,
+        "coreDetails.developerName": 1,
+        "coreDetails.developerLogo": 1,
+        "coreDetails.developerRef": 1,
         "coreDetails.startingPrice": 1,
         "coreDetails.priceOnRequest": 1,
 
+        // Unit configurations
         "unitConfigurations.unitType": 1,
         "unitConfigurations.bedrooms": 1,
         "unitConfigurations.bathrooms": 1,
         "unitConfigurations.area": 1,
         "unitConfigurations.price": 1,
 
+        // Property image
         "media.heroImageUrl": 1,
 
+        // Location
         "locationData.locationName": 1,
         "locationData.customLocation": 1,
         "locationData.locationRef": 1,
       })
+      // Developer information
+      .populate(
+        "coreDetails.developerRef",
+        "name logo image"
+      )
+      // Location hierarchy
       .populate({
         path: "locationData.locationRef",
         select: "name parent",
@@ -4112,6 +4125,7 @@ exports.getRecommendedProperties = async (req, res) => {
       count: properties.length,
       data: properties,
     });
+
   } catch (error) {
     console.error(
       "Get recommended properties error:",
@@ -4165,26 +4179,35 @@ exports.getTrendingProperties = async (req, res) => {
         _id: 1,
         slug: 1,
 
-        // Property title and price
+        // Property details
         "coreDetails.title": 1,
+        "coreDetails.developerName": 1,
+        "coreDetails.developerLogo": 1,
+        "coreDetails.developerRef": 1,
         "coreDetails.startingPrice": 1,
         "coreDetails.priceOnRequest": 1,
 
-        // First configuration is used by the homepage cards
+        // Unit configurations
         "unitConfigurations.unitType": 1,
         "unitConfigurations.bedrooms": 1,
         "unitConfigurations.bathrooms": 1,
         "unitConfigurations.area": 1,
         "unitConfigurations.price": 1,
 
-        // Main property image
+        // Property image
         "media.heroImageUrl": 1,
 
-        // Location information
+        // Location
         "locationData.locationName": 1,
         "locationData.customLocation": 1,
         "locationData.locationRef": 1,
       })
+      // Developer information
+      .populate(
+        "coreDetails.developerRef",
+        "name logo image"
+      )
+      // Location hierarchy
       .populate({
         path: "locationData.locationRef",
         select: "name parent",
@@ -4214,6 +4237,7 @@ exports.getTrendingProperties = async (req, res) => {
       count: properties.length,
       data: properties,
     });
+
   } catch (error) {
     console.error(
       "Get trending properties error:",
@@ -4226,7 +4250,6 @@ exports.getTrendingProperties = async (req, res) => {
     });
   }
 };
-
 
 /* =========================================================
    GET PROPERTY CATEGORIES
