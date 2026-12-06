@@ -5,6 +5,61 @@ const Category = require("../models/Category");
 const Location = require("../models/Location");
 
 // ============================================================
+// LEGACY ABOUT FIELD PROTECTION
+// ============================================================
+// These two fields are no longer used for newly created properties.
+// Existing property records may still contain them, so updates to an
+// existing property must preserve the values already stored in MongoDB.
+// Never trust incoming frontend/AI values to overwrite these legacy values.
+
+const LEGACY_ABOUT_FIELDS = [
+  "aboutTitleLine2",
+  "aboutParagraph2",
+];
+
+const toPlainObject = (value) => {
+  if (!value || typeof value !== "object") return {};
+
+  if (typeof value.toObject === "function") {
+    return value.toObject();
+  }
+
+  return value;
+};
+
+// Remove legacy About fields from any payload used to create a NEW record.
+const stripLegacyAboutFields = (overview) => {
+  const cleaned = {
+    ...toPlainObject(overview),
+  };
+
+  for (const field of LEGACY_ABOUT_FIELDS) {
+    delete cleaned[field];
+  }
+
+  return cleaned;
+};
+
+// For an EXISTING record, preserve the database value and ignore any
+// incoming value for these retired fields. If a legacy field was not
+// stored on the existing record, it is not added during the update.
+const preserveLegacyAboutFields = (incomingOverview, existingOverview) => {
+  const cleaned = stripLegacyAboutFields(incomingOverview);
+  const existing = toPlainObject(existingOverview);
+
+  for (const field of LEGACY_ABOUT_FIELDS) {
+    if (
+      Object.prototype.hasOwnProperty.call(existing, field) &&
+      existing[field] !== undefined
+    ) {
+      cleaned[field] = existing[field];
+    }
+  }
+
+  return cleaned;
+};
+
+// ============================================================
 // HELPERS
 // ============================================================
 
@@ -147,7 +202,8 @@ if (existing) {
     // ================= OVERVIEW CLEAN =================
 
     const cleanedOverview = {
-      ...overview,
+      // New manual properties must not receive retired About fields.
+      ...stripLegacyAboutFields(overview),
 
       highlights:
         overview?.highlights?.filter(
@@ -516,7 +572,9 @@ exports.saveDraft = async (req, res) => {
     // ========================================================
 
     const cleanedOverview = {
-      ...(requestData.overview || {}),
+      // New drafts must not receive retired About fields. When this is an
+      // existing draft, the original database values are restored below.
+      ...stripLegacyAboutFields(requestData.overview || {}),
 
       highlights:
         requestData.overview?.highlights?.filter(
@@ -723,6 +781,14 @@ exports.saveDraft = async (req, res) => {
       // ======================================================
       // UPDATE SAME PROPERTY
       // ======================================================
+
+      // Preserve legacy About values from MongoDB for this existing record.
+      // New frontend payloads no longer contain these fields, and stale
+      // payloads must not be allowed to overwrite the stored values.
+      cleanedData.overview = preserveLegacyAboutFields(
+        cleanedData.overview,
+        property.overview
+      );
 
       property.set({
         ...cleanedData,
@@ -1359,11 +1425,12 @@ const toOptionalNumber = (value, fallback = null) => {
 
     const cleanedOverview =
       overview
-        ? {
-            ...property.overview,
-            ...overview,
+        ? preserveLegacyAboutFields(
+            {
+              ...toPlainObject(property.overview),
+              ...stripLegacyAboutFields(overview),
 
-            highlights:
+              highlights:
               overview.highlights?.filter(
                 (item) =>
                   item?.heading?.trim()
@@ -1389,7 +1456,9 @@ const toOptionalNumber = (value, fallback = null) => {
               property.overview
                 ?.featureBar ||
               [],
-          }
+            },
+            property.overview
+          )
         : property.overview;
 
     // ========================================================
@@ -3481,17 +3550,9 @@ exports.aiCreateProperty = async (req, res) => {
           overview.aboutTitleLine1,
           overviewContent.aboutTitleLine1
         ),
-        aboutTitleLine2: first(
-          overview.aboutTitleLine2,
-          overviewContent.aboutTitleLine2
-        ),
-
+        // Retired fields aboutTitleLine2 and aboutParagraph2 are
+        // intentionally omitted from all newly AI-created properties.
         description: overviewDescription,
-
-        aboutParagraph2: first(
-          overview.aboutParagraph2,
-          overviewContent.aboutParagraph2
-        ),
 
         aboutImageUrl: safeAssetUrl(
           overview.aboutImageUrl || overviewContent.aboutImageUrl
