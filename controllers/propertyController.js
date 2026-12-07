@@ -4066,6 +4066,10 @@ exports.getFeaturedProperties = async (req, res) => {
 
   "media.heroImageUrl": 1,
 
+        // Card status badge and brochure CTA data
+        "keyMetrics.status": 1,
+        "gatedContent.brochurePdfUrl": 1,
+
   "locationData.locationName": 1,
   "locationData.customLocation": 1,
   "locationData.locationRef": 1,
@@ -4148,6 +4152,10 @@ exports.getRecommendedProperties = async (req, res) => {
 
         // Property image
         "media.heroImageUrl": 1,
+
+        // Card status badge and brochure CTA data
+        "keyMetrics.status": 1,
+        "gatedContent.brochurePdfUrl": 1,
 
         // Location
         "locationData.locationName": 1,
@@ -4257,6 +4265,10 @@ exports.getTrendingProperties = async (req, res) => {
 
         // Property image
         "media.heroImageUrl": 1,
+
+        // Card status badge and brochure CTA data
+        "keyMetrics.status": 1,
+        "gatedContent.brochurePdfUrl": 1,
 
         // Location
         "locationData.locationName": 1,
