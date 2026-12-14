@@ -14,8 +14,10 @@ const BRAND = {
   phone: "+919090106101",
   displayPhone: "+91 90901 06101",
   email: "info@propertybouquet.com",
-  notificationEmail: "kushank.pal@amethystlandbase.com",
-
+  notificationEmail: [
+  "kushank.pal@amethystlandbase.com",
+  "shivam.chawla@amethystlandbase.com",
+],
   green: "#0f3b2e",
   darkGreen: "#081f19",
   gold: "#c89d58",
@@ -878,19 +880,28 @@ const buildAdminEmail = ({
             line-height:20px;
           "
         >
-          Ready to follow up? Contact the customer directly.
-        </p>
+          Review the lead in your dashboard or contact the customer directly.
+</p>
 
-        ${
-          normalizedPhone
-            ? actionButton(
-                `tel:+91${normalizedPhone}`,
-                "CALL CUSTOMER",
-                BRAND.gold,
-                "#17251f"
-              )
-            : ""
-        }
+<div style="margin-bottom:12px;">
+  ${actionButton(
+    `${BRAND.website}/admin/leads`,
+    "VIEW LEADS IN DASHBOARD",
+    BRAND.green,
+    BRAND.white
+  )}
+</div>
+
+${
+  normalizedPhone
+    ? actionButton(
+        `tel:+91${normalizedPhone}`,
+        "CALL CUSTOMER",
+        BRAND.gold,
+        "#17251f"
+      )
+    : ""
+}
 
         ${
           whatsappUrl
