@@ -46,6 +46,116 @@ const cleanString = (value, maxLength = 500) =>
     ? value.trim().slice(0, maxLength)
     : "";
 
+// =========================================================
+// PROPERTY POPUP METADATA — compatible with older website forms
+// =========================================================
+
+const UTM_KEYS = [
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_content",
+  "utm_term",
+];
+
+const BUYER_TYPE_LABELS = Object.freeze({
+  buyer: "Buyer / Investor",
+  channel_partner: "Channel Partner",
+});
+
+const ENQUIRY_INTENT_LABELS = Object.freeze({
+  auto: "Property Details",
+  consultation: "Property Consultation",
+  price: "Price Details",
+  brochure: "Download Brochure",
+  floorplan: "Floor Plans",
+  masterplan: "Master Plan",
+  visit: "Site Visit",
+});
+
+const CONSENT_METHOD_LABELS = Object.freeze({
+  form_submission: "Form submission",
+  checkbox: "Checkbox",
+});
+
+const UTM_LABELS = Object.freeze({
+  utm_source: "UTM Source",
+  utm_medium: "UTM Medium",
+  utm_campaign: "UTM Campaign",
+  utm_content: "UTM Content",
+  utm_term: "UTM Term",
+});
+
+const isAllowedLeadEnum = (field, value) => {
+  const allowed = Lead.schema.path(field)?.enumValues;
+  return Array.isArray(allowed) && allowed.includes(value);
+};
+
+const normalizeOptionalLeadEnum = (field, value) => {
+  const normalized = cleanString(value, 100);
+  return normalized && isAllowedLeadEnum(field, normalized)
+    ? normalized
+    : "";
+};
+
+const resolveLeadPageContext = (body, property) => {
+  // The property modal sends propertyUrl. Existing forms use pageUrl.
+  // Keep pageUrl as the canonical MongoDB field used by the admin UI.
+  const pageUrl = cleanString(body.pageUrl, 2000) ||
+    cleanString(body.propertyUrl, 2000);
+
+  let parsed = null;
+  if (pageUrl) {
+    try {
+      const candidate = new URL(
+        pageUrl,
+        pageUrl.startsWith("/") && !pageUrl.startsWith("//")
+          ? BRAND.website
+          : undefined
+      );
+      if (candidate.protocol === "http:" || candidate.protocol === "https:") {
+        parsed = candidate;
+      }
+    } catch {
+      // Retain the original sanitized page URL for older forms.
+    }
+  }
+
+  return {
+    pageUrl,
+    pagePath: cleanString(body.pagePath, 1000) ||
+      cleanString(parsed?.pathname, 1000),
+    pageTitle: cleanString(body.pageTitle, 500) ||
+      (body.propertyUrl ? cleanString(property, 500) : ""),
+    parsed,
+  };
+};
+
+const normalizeLeadMetadata = (body, parsedPageUrl) => {
+  // Do not infer consent for other forms; only retain an explicit boolean
+  // supplied by the form. New modal submissions send form_submission.
+  const consent = typeof body.consent === "boolean" ? body.consent : null;
+  const consentMethod = consent === true
+    ? normalizeOptionalLeadEnum("consentMethod", body.consentMethod)
+    : "";
+
+  const campaign = {};
+  for (const key of UTM_KEYS) {
+    campaign[key] = cleanString(body[key], 200) ||
+      cleanString(parsedPageUrl?.searchParams.get(key), 200);
+  }
+
+  return {
+    buyerType: normalizeOptionalLeadEnum("buyerType", body.buyerType),
+    enquiryIntent: normalizeOptionalLeadEnum("enquiryIntent", body.enquiryIntent),
+    countryCode: "+91",
+    consent,
+    consentMethod,
+    consentAt: consent === true ? new Date() : null,
+    ...campaign,
+  };
+};
+
 const formatCurrency = (value) => {
   if (value === undefined || value === null || value === "") {
     return "—";
@@ -497,6 +607,7 @@ const buildAdminEmail = ({
   pageUrl,
   pagePath,
   pageTitle,
+  leadMetadata = {},
   roiDetails,
   createdAt,
 }) => {
@@ -559,6 +670,36 @@ const buildAdminEmail = ({
       "Page Title",
       escapeHtml(pageTitle),
     ]);
+  }
+
+  if (leadMetadata.buyerType) {
+    leadInformation.push([
+      "Buyer Type",
+      escapeHtml(BUYER_TYPE_LABELS[leadMetadata.buyerType] || leadMetadata.buyerType),
+    ]);
+  }
+
+  if (leadMetadata.enquiryIntent) {
+    leadInformation.push([
+      "Requested Information",
+      escapeHtml(ENQUIRY_INTENT_LABELS[leadMetadata.enquiryIntent] || leadMetadata.enquiryIntent),
+    ]);
+  }
+
+  if (typeof leadMetadata.consent === "boolean") {
+    const method = CONSENT_METHOD_LABELS[leadMetadata.consentMethod] || "";
+    leadInformation.push([
+      "Contact Consent",
+      escapeHtml(leadMetadata.consent
+        ? "Yes" + (method ? " — " + method : "")
+        : "No"),
+    ]);
+  }
+
+  for (const key of UTM_KEYS) {
+    if (leadMetadata[key]) {
+      leadInformation.push([UTM_LABELS[key], escapeHtml(leadMetadata[key])]);
+    }
   }
 
   const leadRows = leadInformation
@@ -1246,6 +1387,7 @@ const sendEmailSafely = async ({
 
 exports.createLead = async (req, res) => {
   try {
+    const body = req.body || {};
     const {
       name,
       phone,
@@ -1254,10 +1396,7 @@ exports.createLead = async (req, res) => {
       source,
       leadType,
       roiDetails,
-      pageUrl,
-      pagePath,
-      pageTitle,
-    } = req.body || {};
+    } = body;
 
     // -----------------------------------------------------
     // BASIC VALIDATION
@@ -1334,9 +1473,20 @@ exports.createLead = async (req, res) => {
     const cleanLeadType =
       cleanString(leadType, 100) || "General";
 
-    const cleanPageUrl = cleanString(pageUrl, 2000);
-    const cleanPagePath = cleanString(pagePath, 1000);
-    const cleanPageTitle = cleanString(pageTitle, 500);
+    // Return a useful client error rather than a Mongoose enum failure.
+    if (!isAllowedLeadEnum("source", cleanSource)) {
+      return res.status(400).json({ success: false, message: "Invalid lead source" });
+    }
+
+    if (!isAllowedLeadEnum("leadType", cleanLeadType)) {
+      return res.status(400).json({ success: false, message: "Invalid lead type" });
+    }
+
+    const pageContext = resolveLeadPageContext(body, cleanProperty);
+    const cleanPageUrl = pageContext.pageUrl;
+    const cleanPagePath = pageContext.pagePath;
+    const cleanPageTitle = pageContext.pageTitle;
+    const leadMetadata = normalizeLeadMetadata(body, pageContext.parsed);
 
     const cleanRoiDetails =
       roiDetails &&
@@ -1383,6 +1533,7 @@ exports.createLead = async (req, res) => {
       pageTitle: cleanPageTitle,
       priority: "Warm",
       roiDetails: cleanRoiDetails,
+      ...leadMetadata,
     });
 
     // -----------------------------------------------------
@@ -1408,6 +1559,7 @@ exports.createLead = async (req, res) => {
         pageUrl: cleanPageUrl,
         pagePath: cleanPagePath,
         pageTitle: cleanPageTitle,
+        leadMetadata,
         roiDetails: cleanRoiDetails,
         createdAt: lead.createdAt || new Date(),
       }),
@@ -1521,6 +1673,9 @@ exports.updateLead = async (req, res) => {
       "pagePath",
       "pageTitle",
       "roiDetails",
+      "buyerType",
+      "enquiryIntent",
+      ...UTM_KEYS,
     ];
 
     const updates = {};
@@ -1592,6 +1747,9 @@ exports.updateLead = async (req, res) => {
       "pageUrl",
       "pagePath",
       "pageTitle",
+      "buyerType",
+      "enquiryIntent",
+      ...UTM_KEYS,
     ]) {
       if (Object.prototype.hasOwnProperty.call(updates, field)) {
         if (typeof updates[field] !== "string") {
@@ -1608,11 +1766,19 @@ exports.updateLead = async (req, res) => {
           pageUrl: 2000,
           pagePath: 1000,
           pageTitle: 500,
+          buyerType: 100,
+          enquiryIntent: 100,
+          ...Object.fromEntries(UTM_KEYS.map((key) => [key, 200])),
         };
 
         updates[field] = updates[field]
           .trim()
           .slice(0, limits[field]);
+
+        if (["source", "leadType", "buyerType", "enquiryIntent"].includes(field) &&
+            !isAllowedLeadEnum(field, updates[field])) {
+          return res.status(400).json({ success: false, message: `Invalid ${field}` });
+        }
       }
     }
 
@@ -1761,6 +1927,15 @@ const buildLeadratWebsitePayload = (lead) => {
     : "";
   const { submittedDate, submittedTime } = getIndiaSubmissionParts(lead.createdAt || new Date());
 
+  const popupMetadata = {};
+  for (const key of ["buyerType", "enquiryIntent", "consentMethod", ...UTM_KEYS]) {
+    const value = cleanString(lead[key], 200);
+    if (value) popupMetadata[key] = value;
+  }
+  if (typeof lead.consent === "boolean") {
+    popupMetadata.consent = String(lead.consent);
+  }
+
   return {
     name: cleanString(lead.name, 150),
     state: "",
@@ -1790,6 +1965,7 @@ const buildLeadratWebsitePayload = (lead) => {
       pagePath: cleanString(lead.pagePath, 1000),
       pageTitle: cleanString(lead.pageTitle, 500),
       roiDetails: JSON.stringify(roi),
+      ...popupMetadata,
     },
   };
 };

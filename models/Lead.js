@@ -59,6 +59,7 @@ const leadSchema = new mongoose.Schema(
         "Website - 4 Second Popup",
         "Website - Floating Contact Widget",
         "Property Preview",
+        "Property Auto Popup",
         "Facebook",
         "Google",
         "Referral",
@@ -99,6 +100,74 @@ const leadSchema = new mongoose.Schema(
       default: "",
       trim: true,
     },
+
+    /*
+    ========================================================
+    PROPERTY ENQUIRY DETAILS
+    ========================================================
+    Optional fields: older website forms and existing leads
+    continue to work without supplying any of these.
+    */
+
+    buyerType: {
+      type: String,
+      enum: ["", "buyer", "channel_partner"],
+      default: "",
+      trim: true,
+    },
+
+    enquiryIntent: {
+      type: String,
+      enum: [
+        "",
+        "auto",
+        "consultation",
+        "price",
+        "brochure",
+        "floorplan",
+        "masterplan",
+        "visit",
+      ],
+      default: "",
+      trim: true,
+    },
+
+    countryCode: {
+      type: String,
+      default: "+91",
+      enum: ["+91"],
+    },
+
+    // Null means that an older form did not supply a consent record.
+    // Do not silently mark historic enquiries as having consented.
+    consent: {
+      type: Boolean,
+      default: null,
+    },
+
+    consentMethod: {
+      type: String,
+      enum: ["", "form_submission", "checkbox"],
+      default: "",
+    },
+
+    consentAt: {
+      type: Date,
+      default: null,
+    },
+
+    /*
+    ========================================================
+    CAMPAIGN ATTRIBUTION
+    ========================================================
+    Match the website's UTM query parameter names.
+    */
+
+    utm_source: { type: String, trim: true, maxlength: 200, default: "" },
+    utm_medium: { type: String, trim: true, maxlength: 200, default: "" },
+    utm_campaign: { type: String, trim: true, maxlength: 200, default: "" },
+    utm_content: { type: String, trim: true, maxlength: 200, default: "" },
+    utm_term: { type: String, trim: true, maxlength: 200, default: "" },
 
     /*
     ========================================================
