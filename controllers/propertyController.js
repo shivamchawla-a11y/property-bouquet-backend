@@ -4070,6 +4070,14 @@ exports.getFeaturedProperties = async (req, res) => {
         "keyMetrics.status": 1,
         "gatedContent.brochurePdfUrl": 1,
 
+        // Lightweight configuration labels for homepage cards.
+        // Do not return gated floor-plan images, pricing or payment plans.
+        "categoryData.categoryName": 1,
+        "gatedContent.configurationType": 1,
+        "gatedContent.floorPlans.unitType": 1,
+        "gatedContent.floorPlans.bedrooms": 1,
+        "gatedContent.plotConfigurations.plotType": 1,
+
   "locationData.locationName": 1,
   "locationData.customLocation": 1,
   "locationData.locationRef": 1,
@@ -4156,6 +4164,14 @@ exports.getRecommendedProperties = async (req, res) => {
         // Card status badge and brochure CTA data
         "keyMetrics.status": 1,
         "gatedContent.brochurePdfUrl": 1,
+
+        // Lightweight configuration labels for homepage cards.
+        // Do not return gated floor-plan images, pricing or payment plans.
+        "categoryData.categoryName": 1,
+        "gatedContent.configurationType": 1,
+        "gatedContent.floorPlans.unitType": 1,
+        "gatedContent.floorPlans.bedrooms": 1,
+        "gatedContent.plotConfigurations.plotType": 1,
 
         // Location
         "locationData.locationName": 1,
@@ -4269,6 +4285,14 @@ exports.getTrendingProperties = async (req, res) => {
         // Card status badge and brochure CTA data
         "keyMetrics.status": 1,
         "gatedContent.brochurePdfUrl": 1,
+
+        // Lightweight configuration labels for homepage cards.
+        // Do not return gated floor-plan images, pricing or payment plans.
+        "categoryData.categoryName": 1,
+        "gatedContent.configurationType": 1,
+        "gatedContent.floorPlans.unitType": 1,
+        "gatedContent.floorPlans.bedrooms": 1,
+        "gatedContent.plotConfigurations.plotType": 1,
 
         // Location
         "locationData.locationName": 1,
